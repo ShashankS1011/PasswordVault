@@ -472,3 +472,124 @@ def restore_snapshot(snapshot_path: Path, vault_path: Optional[Path] = None) -> 
     shutil.copy2(source_snap, target_vault)
     return target_vault
 
+
+VALID_CONFIG_KEYS = {
+    "theme",
+    "clipboard_timeout",
+    "show_seconds",
+    "auto_lock_seconds",
+    "default_backup_retention",
+    "completion_enabled",
+    "name",
+}
+
+
+def get_config_value(key: str) -> Any:
+    """Retrieve a specific configuration value."""
+    cfg = load_config()
+    return cfg.get(key)
+
+
+def set_config_value(key: str, value: Any) -> Any:
+    """Set and validate a specific configuration value, persisting it."""
+    from vault.ui import THEMES
+
+    clean_key = str(key).strip()
+    if clean_key not in VALID_CONFIG_KEYS:
+        valid_str = ", ".join(sorted(VALID_CONFIG_KEYS))
+        raise ValueError(f"Invalid configuration key '{key}'. Valid keys: {valid_str}")
+
+    parsed_value = value
+    if clean_key == "theme":
+        t = str(value).strip().lower()
+        if t not in THEMES and t != "auto":
+            valid_themes = ", ".join(sorted(THEMES.keys())) + ", auto"
+            raise ValueError(f"Invalid theme '{value}'. Valid themes: {valid_themes}")
+        parsed_value = t
+    elif clean_key == "clipboard_timeout":
+        v = int(value)
+        if not (1 <= v <= 300):
+            raise ValueError("clipboard_timeout must be between 1 and 300 seconds")
+        parsed_value = v
+    elif clean_key == "show_seconds":
+        v = int(value)
+        if not (1 <= v <= 60):
+            raise ValueError("show_seconds must be between 1 and 60 seconds")
+        parsed_value = v
+    elif clean_key == "auto_lock_seconds":
+        v = int(value)
+        if not (10 <= v <= 3600):
+            raise ValueError("auto_lock_seconds must be between 10 and 3600 seconds")
+        parsed_value = v
+    elif clean_key == "default_backup_retention":
+        v = int(value)
+        if not (1 <= v <= 100):
+            raise ValueError("default_backup_retention must be between 1 and 100")
+        parsed_value = v
+    elif clean_key == "completion_enabled":
+        if isinstance(value, str):
+            parsed_value = value.strip().lower() in ("true", "1", "yes", "on")
+        else:
+            parsed_value = bool(value)
+
+    save_config(**{clean_key: parsed_value})
+    return parsed_value
+
+
+def verify_all_backups(
+    backup_dir: Path,
+    master_password: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Scan and verify integrity of all backups and snapshots in a directory."""
+    from vault.crypto import decrypt_any_backup, verify_vault_integrity
+
+    dir_path = canonicalize_path(backup_dir)
+    if not dir_path.is_dir():
+        return []
+
+    patterns = ["*.pvex", "*.pvex.gz", "*.enc", "*.snap"]
+    found_files: List[Path] = []
+    for pat in patterns:
+        found_files.extend(dir_path.glob(pat))
+    snap_sub = dir_path / "snapshots"
+    if snap_sub.is_dir() and snap_sub != dir_path:
+        found_files.extend(snap_sub.glob("*.snap"))
+
+    found_files = sorted(set(found_files), key=lambda p: p.stat().st_mtime, reverse=True)
+    results: List[Dict[str, Any]] = []
+
+    for f in found_files:
+        stat = f.stat()
+        file_info: Dict[str, Any] = {
+            "path": f,
+            "filename": f.name,
+            "size": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            "valid_header": False,
+            "decryptable": None,
+            "entries_count": 0,
+            "error": "",
+        }
+        try:
+            raw = f.read_bytes()
+            is_valid, msg = verify_vault_integrity(raw)
+            file_info["valid_header"] = is_valid
+            if not is_valid:
+                file_info["error"] = msg
+            elif master_password:
+                try:
+                    dec = decrypt_any_backup(raw, master_password)
+                    file_info["decryptable"] = True
+                    entries = dec.get("entries", dec)
+                    file_info["entries_count"] = len(entries) if isinstance(entries, dict) else 0
+                except Exception as dec_exc:
+                    file_info["decryptable"] = False
+                    file_info["error"] = str(dec_exc)
+        except Exception as e:
+            file_info["error"] = str(e)
+
+        results.append(file_info)
+
+    return results
+
+

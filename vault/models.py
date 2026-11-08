@@ -2,11 +2,14 @@
 """Vault entry models, schema validation, and version migration."""
 from __future__ import annotations
 
+import base64
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from vault.constants import ENV_NAME_RE, MAX_ENTRY_HISTORY, VAULT_SCHEMA_VERSION
+
+MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024  # 2 MB per attachment
 
 
 def hostname_of(url: str) -> str:
@@ -99,6 +102,126 @@ def entry_custom_fields(entry: Dict[str, Any] | str) -> Dict[str, str]:
         if isinstance(fields, dict):
             return {str(k): str(v) for k, v in fields.items()}
     return {}
+
+
+def set_custom_field(entry: Dict[str, Any], key: str, value: str) -> None:
+    """Set or update a custom field on a vault entry."""
+    if not isinstance(entry, dict):
+        raise ValueError("Entry must be a dictionary")
+    k = str(key).strip()
+    if not k:
+        raise ValueError("Custom field key cannot be empty")
+    fields = entry.setdefault("custom_fields", {})
+    fields[k] = str(value)
+
+
+def get_custom_field(entry: Dict[str, Any], key: str) -> Optional[str]:
+    """Retrieve custom field value by key."""
+    if not isinstance(entry, dict):
+        return None
+    fields = entry.get("custom_fields", {})
+    if isinstance(fields, dict) and key in fields:
+        return str(fields[key])
+    return None
+
+
+def add_attachment(
+    entry: Dict[str, Any],
+    filename: str,
+    data: bytes,
+    mime_type: str = "application/octet-stream",
+) -> None:
+    """Store an encrypted base64-encoded file attachment within an entry."""
+    if not isinstance(entry, dict):
+        raise ValueError("Entry must be a dictionary")
+    fn = str(filename).strip()
+    if not fn:
+        raise ValueError("Attachment filename cannot be empty")
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise ValueError(f"Attachment exceeds maximum permitted size of {MAX_ATTACHMENT_BYTES // (1024*1024)} MB")
+    attachments = entry.setdefault("attachments", {})
+    attachments[fn] = {
+        "size": len(data),
+        "mime": mime_type,
+        "data": base64.b64encode(data).decode("ascii"),
+        "created": date.today().isoformat(),
+    }
+
+
+def get_attachment(entry: Dict[str, Any], filename: str) -> Optional[bytes]:
+    """Retrieve raw bytes of an attachment."""
+    if not isinstance(entry, dict):
+        return None
+    attachments = entry.get("attachments", {})
+    if not isinstance(attachments, dict) or filename not in attachments:
+        return None
+    att = attachments[filename]
+    if isinstance(att, dict) and "data" in att:
+        try:
+            return base64.b64decode(att["data"])
+        except Exception:
+            return None
+    return None
+
+
+def list_attachments(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """List all attachments stored on an entry."""
+    if not isinstance(entry, dict):
+        return []
+    attachments = entry.get("attachments", {})
+    if not isinstance(attachments, dict):
+        return []
+    res = []
+    for fn, att in attachments.items():
+        if isinstance(att, dict):
+            res.append({
+                "filename": fn,
+                "size": int(att.get("size", 0)),
+                "mime": str(att.get("mime", "application/octet-stream")),
+                "created": str(att.get("created", "")),
+            })
+    return sorted(res, key=lambda x: x["filename"])
+
+
+def remove_attachment(entry: Dict[str, Any], filename: str) -> bool:
+    """Remove an attachment from an entry."""
+    if not isinstance(entry, dict):
+        return False
+    attachments = entry.get("attachments", {})
+    if isinstance(attachments, dict) and filename in attachments:
+        del attachments[filename]
+        return True
+    return False
+
+
+def rollback_password(entry: Dict[str, Any], history_index: int = -1) -> Tuple[bool, str]:
+    """Revert password to a previous historical revision, archiving current password."""
+    if not isinstance(entry, dict):
+        return False, "Entry is not a dictionary"
+    hist = entry.get("history", [])
+    if not isinstance(hist, list) or not hist:
+        return False, "No password history recorded for this entry"
+
+    try:
+        target = hist[history_index]
+    except IndexError:
+        return False, f"History index {history_index} is out of range (history length: {len(hist)})"
+
+    prev_pwd = target.get("password") if isinstance(target, dict) else str(target)
+    if not prev_pwd:
+        return False, "Invalid historical revision record"
+
+    curr_pwd = entry.get("password", "")
+    if curr_pwd:
+        hist.append({
+            "password": curr_pwd,
+            "date": date.today().isoformat(),
+            "reason": "pre-rollback-backup",
+        })
+        prune_entry_history(entry)
+
+    entry["password"] = prev_pwd
+    return True, f"Successfully rolled back password to revision from {target.get('date', 'previous')}"
 
 
 def prune_entry_history(entry: Dict[str, Any], max_history: int = MAX_ENTRY_HISTORY) -> int:

@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 CREATOR_NAME = "Shashank"
 
 DEFAULT_CLIPBOARD_TIMEOUT = 15

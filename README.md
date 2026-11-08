@@ -119,6 +119,8 @@ vault totp GitHub
 | `vault get <name> --totp` | Display live TOTP 2FA code with remaining validity |
 | `vault get <name> --qr` | Display secret as ASCII QR code in terminal |
 | `vault get <name> --raw` | Print raw secret only to stdout (for scripting and pipes) |
+| `vault get <name> --field <key>` | Retrieve specific custom field value |
+| `vault get <name> --inspect` | Display entry security diagnostics without printing secret |
 | `vault get <name> --check-age` | Check credential age against recommended rotation policy |
 | `vault get --url <domain>` | Search credentials matching URL or hostname |
 | `vault search <query> [--regex]` | Search entries by keyword or regular expression pattern |
@@ -134,6 +136,8 @@ vault totp GitHub
 | `vault list --fav` | Filter entries flagged as favorites |
 | `vault list --tag <tags>` | Filter entries matching comma-separated tags |
 | `vault list --regex <pattern>` | Filter entries using regular expressions |
+| `vault list --expired` | Filter expired credentials |
+| `vault list --overdue` | Filter credentials overdue for rotation |
 | `vault list --expiring-soon [days]` | Filter credentials expiring within N days (default: 14) |
 | `vault list --json` | Output entry names as a JSON array |
 
@@ -154,6 +158,10 @@ vault totp GitHub
 
 | Command | Description |
 | --- | --- |
+| `vault put <name> [options]` | Create or update entry directly from CLI (`--password`, `--username`, `--url`, `--notes`, `--tags`, `--generate`, `--overwrite`) |
+| `vault set-field <name> <key> <val>` | Set or update a custom field on an entry |
+| `vault attach <add\|get\|list\|remove> <name>` | Manage encrypted file attachments on an entry |
+| `vault history <name> [--rollback <idx>]` | Inspect password change revisions or rollback to previous password |
 | `vault edit [name]` | Interactively edit entry fields with diff review |
 | `vault clone <src> <dest>` | Duplicate credential entry preserving metadata |
 | `vault rename <old> <new>` | Rename an entry atomically across all indices |
@@ -186,6 +194,7 @@ vault totp GitHub
 | `vault backup [--output <path>]` | Create encrypted vault backup archive |
 | `vault backup --compress` | Create gzip-compressed encrypted backup archive (`.pvex.gz`) |
 | `vault backup --verify <path>` | Verify decryptability and schema integrity of a backup file |
+| `vault backup --check-all [--dir <dir>]` | Batch scan and verify integrity of all backups and snapshots |
 | `vault backup --prune [n]` | Prune oldest backups exceeding retention count (default: 10) |
 | `vault snapshot --list` | List timestamped rolling snapshots created before writes |
 | `vault snapshot --restore <path>` | Restore snapshot with automated pre-restore safety copy |
@@ -197,18 +206,20 @@ vault totp GitHub
 | --- | --- |
 | `vault export [--output <path>]` | Export encrypted archive (`.pvex` or `.pvex.gz`) |
 | `vault export --format encrypted-json` | Export authenticated AES-256-GCM encrypted JSON envelope |
+| `vault export --format keepass-xml` | Export credentials to KeePass 2.x XML format |
 | `vault export --format csv [--delimiter ,]` | Export vault entries to customizable CSV |
 | `vault export --format env` | Export credentials to local `.env` configuration file |
 | `vault import <file>` | Import from KeePass 2.x XML, Bitwarden JSON, or browser CSV |
+| `vault import <file> --format 1password` | Import from 1Password CSV export with tags and custom fields |
 | `vault import <file> --format encrypted-json` | Import authenticated encrypted JSON envelope |
 
-### Automation and Process Injection
+### Automation and Configuration
 
 | Command | Description |
 | --- | --- |
 | `vault run KEY1 [KEY2...] -- <command>` | Inject decrypted secrets as environment variables into process |
 | `vault completion <shell>` | Generate shell completion (`powershell`, `bash`, `zsh`, `fish`) |
-| `vault config` | Configure terminal themes, clipboard delays, and auto-lock timers |
+| `vault config [show\|get\|set] [key] [val]` | Granular CLI configuration management (`--json`) |
 
 ---
 
@@ -258,7 +269,7 @@ Vault files are stored in a dedicated local directory with restricted user-only 
 The repository includes a comprehensive automated test suite covering cryptographic derivation, AEAD encryption, tamper detection, CLI commands, importers, exporters, and UI rendering:
 
 ```powershell
-# Run full automated test suite (98 tests)
+# Run full automated test suite (108 tests)
 python -m pytest
 
 # Run linting and style validation

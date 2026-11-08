@@ -291,3 +291,83 @@ def import_keepass_xml(
     return added, skipped
 
 
+def import_1password_csv(
+    vault: Dict[str, Any],
+    session: Any,
+    csv_path: Path,
+    on_conflict: str = "rename",
+    auto_shred: bool = False,
+) -> Tuple[int, int]:
+    """Import credentials from 1Password CSV export with column mapping and tags."""
+    from vault.crypto import save_vault
+
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"File not found: {csv_path}")
+
+    added = 0
+    skipped = 0
+
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            pwd = _csv_pick(row, CSV_ALIASES["password"])
+            if not pwd:
+                skipped += 1
+                continue
+
+            name = _csv_pick(row, CSV_ALIASES["name"])
+            url = _csv_pick(row, CSV_ALIASES["url"])
+            user = _csv_pick(row, CSV_ALIASES["username"])
+            notes = _csv_pick(row, ("notes plaintext", "notes", "note", "comment"))
+            totp = _csv_pick(row, ("one-time password", "totp", "otp", "2fa"))
+            raw_tags = _csv_pick(row, ("tags", "tag", "category"))
+
+            if not name and url:
+                parsed = urlparse(url)
+                name = parsed.netloc or parsed.path
+            if not name:
+                name = f"1Password-{added + 1}"
+
+            if name in vault:
+                if on_conflict == "skip":
+                    skipped += 1
+                    continue
+                elif on_conflict == "rename":
+                    name = _pick_conflict_name(name, vault)
+
+            entry: Dict[str, Any] = {
+                "type": "password",
+                "username": user,
+                "password": pwd,
+            }
+            if url:
+                entry["url"] = url
+            if notes:
+                entry["notes"] = notes
+            if totp:
+                entry["totp_secret"] = totp
+            if raw_tags:
+                entry["tags"] = [t.strip() for t in raw_tags.split(",") if t.strip()]
+
+            standard_cols = {
+                "title", "name", "website", "url", "username", "user", "password",
+                "notes plaintext", "notes", "one-time password", "totp", "favorite", "tags",
+            }
+            custom_fields = {}
+            for col_name, val in row.items():
+                if col_name and col_name.strip().lower() not in standard_cols and val:
+                    custom_fields[col_name.strip()] = str(val).strip()
+            if custom_fields:
+                entry["custom_fields"] = custom_fields
+
+            vault[name] = validate_entry(entry, name)
+            added += 1
+
+    save_vault(session, vault)
+    if auto_shred:
+        shred_file(csv_path)
+
+    return added, skipped
+
+
+

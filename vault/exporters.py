@@ -143,3 +143,56 @@ def export_csv(
     tmp_path.replace(output_path)
     return count
 
+
+def export_keepass_xml(
+    vault: Dict[str, Any],
+    output_path: Optional[Path] = None,
+) -> Path:
+    """Export credentials to KeePass 2.x standard XML format."""
+    import xml.etree.ElementTree as ET
+
+    out = output_path or Path.cwd() / "vault-export.xml"
+
+    root = ET.Element("KeePassFile")
+    meta = ET.SubElement(root, "Meta")
+    gen_app = ET.SubElement(meta, "Generator")
+    gen_app.text = "PasswordVault"
+
+    root_elem = ET.SubElement(root, "Root")
+    group_elem = ET.SubElement(root_elem, "Group")
+    name_elem = ET.SubElement(group_elem, "Name")
+    name_elem.text = "PasswordVault Export"
+
+    for entry_name, entry in sorted(vault.items()):
+        if not isinstance(entry, dict):
+            continue
+        entry_elem = ET.SubElement(group_elem, "Entry")
+
+        fields_to_add = [
+            ("Title", entry_name),
+            ("UserName", str(entry.get("username", ""))),
+            ("Password", str(entry_secret(entry))),
+            ("URL", str(entry.get("url", ""))),
+            ("Notes", str(entry.get("notes", ""))),
+        ]
+
+        totp_sec = entry_totp(entry)
+        if totp_sec:
+            fields_to_add.append(("TOTP", totp_sec))
+
+        for k, v in entry_custom_fields(entry).items():
+            if k not in [f[0] for f in fields_to_add]:
+                fields_to_add.append((str(k), str(v)))
+
+        for key_text, val_text in fields_to_add:
+            str_elem = ET.SubElement(entry_elem, "String")
+            k_elem = ET.SubElement(str_elem, "Key")
+            k_elem.text = key_text
+            v_elem = ET.SubElement(str_elem, "Value")
+            v_elem.text = val_text
+
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    secure_write(out, xml_bytes)
+    return out
+
+

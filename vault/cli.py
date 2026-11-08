@@ -44,6 +44,7 @@ from vault.exporters import (
     export_csv,
     export_dotenv,
     export_encrypted_json,
+    export_keepass_xml,
     export_vault,
     to_env_name,
 )
@@ -69,6 +70,7 @@ from vault.features.health import (
 from vault.features.pwned import audit_vault_breaches, check_password_breach
 from vault.features.totp import display_totp_live
 from vault.importers import (
+    import_1password_csv,
     import_bitwarden_json,
     import_csv,
     import_encrypted_json,
@@ -80,11 +82,20 @@ from vault.integrations import (
     run_native_messaging_host,
 )
 from vault.models import (
+    add_attachment,
     days_until_expiry,
+    entry_custom_fields,
     entry_is_favorite,
     entry_secret,
     entry_totp,
+    entry_type,
+    get_attachment,
+    get_custom_field,
     hostname_of,
+    list_attachments,
+    remove_attachment,
+    rollback_password,
+    set_custom_field,
     validate_entry,
     validate_vault_schema_detailed,
 )
@@ -93,6 +104,7 @@ from vault.storage import (
     clear_failures,
     empty_trash,
     file_lock,
+    get_config_value,
     list_snapshots,
     load_config,
     load_trash,
@@ -102,7 +114,11 @@ from vault.storage import (
     restore_snapshot,
     save_config,
     save_trash,
+    secure_write,
+    set_config_value,
+    sync_names_index,
     trash_add,
+    verify_all_backups,
     verify_backup,
 )
 from vault.ui import (
@@ -1100,10 +1116,13 @@ def cmd_doctor(argv: Optional[List[str]] = None) -> int:
 
 
 def cmd_config(argv: Optional[List[str]] = None) -> int:
-    session, vault = unlock_vault()
-    if session:
-        config_dialog(session)
-    return 0
+    args = list(argv or [])
+    if not args:
+        session, vault = unlock_vault()
+        if session:
+            config_dialog(session)
+        return 0
+    return main(["config"] + args)
 
 
 def cmd_completion(argv: Optional[List[str]] = None) -> int:
@@ -1140,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vault",
         description=f"Secure Password Vault v{VERSION} - Zero-trust local password manager",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"vault {VERSION}")
     parser.add_argument("--theme", choices=THEME_NAMES + ["auto"], help="Set terminal theme")
@@ -1161,12 +1181,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.add_argument("--raw", action="store_true", help="Print raw secret only to stdout without newline")
     p_get.add_argument("--quiet", action="store_true", help="Suppress status output")
     p_get.add_argument("--check-age", action="store_true", help="Check credential age and alert if rotation is overdue")
+    p_get.add_argument("--field", type=str, help="Retrieve value of specific custom field")
+    p_get.add_argument("--inspect", action="store_true", help="Display entry security diagnostics without printing secret")
+
+    # set-field
+    p_sf = subparsers.add_parser("set-field", help="Set or update a custom field on an entry")
+    p_sf.add_argument("name", help="Entry name")
+    p_sf.add_argument("field_name", help="Custom field key")
+    p_sf.add_argument("value", help="Custom field value")
+
+    # put
+    p_put = subparsers.add_parser("put", help="Create or update a credential entry directly from CLI arguments")
+    p_put.add_argument("name", help="Entry name")
+    p_put.add_argument("--password", "--secret", "-p", type=str, help="Password secret value")
+    p_put.add_argument("--username", "-u", type=str, default="", help="Username or login account")
+    p_put.add_argument("--url", type=str, default="", help="Website login URL")
+    p_put.add_argument("--notes", type=str, default="", help="Notes or comments")
+    p_put.add_argument("--totp", type=str, default="", help="TOTP 2FA secret seed")
+    p_put.add_argument("--tags", type=str, default="", help="Comma-separated tags")
+    p_put.add_argument("--generate", action="store_true", help="Generate a secure password automatically if not provided")
+    p_put.add_argument("--length", type=int, default=20, help="Generated password length")
+    p_put.add_argument("--overwrite", action="store_true", help="Overwrite entry if it already exists")
+
+    # attach
+    p_att = subparsers.add_parser("attach", help="Manage encrypted entry attachments")
+    p_att.add_argument("action", choices=["add", "get", "list", "remove"], help="Attachment action")
+    p_att.add_argument("name", help="Entry name")
+    p_att.add_argument("file_or_name", nargs="?", default="", help="File path to attach or attachment filename")
+    p_att.add_argument("--output", "-o", type=Path, help="Output destination for extracted attachment")
+
+    # history
+    p_hist = subparsers.add_parser("history", help="View password history or rollback to a previous password")
+    p_hist.add_argument("name", help="Entry name")
+    p_hist.add_argument("--rollback", type=int, nargs="?", const=-1, help="Rollback to historical password by index")
+    p_hist.add_argument("--json", action="store_true", help="Output history as JSON")
 
     # list
     p_list = subparsers.add_parser("list", help="List all entry names")
     p_list.add_argument("--tag", type=str, help="Filter entries by tag(s)")
     p_list.add_argument("--fav", action="store_true", help="Show favorites only")
     p_list.add_argument("--regex", "-r", type=str, help="Filter entries by regular expression pattern")
+    p_list.add_argument("--expired", action="store_true", help="Filter expired credentials")
+    p_list.add_argument("--overdue", action="store_true", help="Filter credentials overdue for rotation")
     p_list.add_argument("--expiring-soon", type=int, nargs="?", const=14, help="Show credentials expiring within N days")
     p_list.add_argument("--json", action="store_true", help="Output names in JSON array")
     p_list.add_argument("--compact", "-c", action="store_true", help="Display dense single-line listing")
@@ -1211,6 +1267,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--compress", "-z", action="store_true", help="Create compressed backup archive (.pvex.gz)")
     p_bak.add_argument("--verify", type=Path, help="Verify integrity of an encrypted backup file")
     p_bak.add_argument("--prune", type=int, nargs="?", const=10, help="Prune older backups exceeding retention count")
+    p_bak.add_argument("--check-all", action="store_true", help="Scan and verify integrity of all backups and snapshots")
+    p_bak.add_argument("--dir", type=Path, help="Directory to scan for backups")
+    p_bak.add_argument("--json", action="store_true", help="Output backup verification report as JSON")
 
     # snapshot
     p_snap = subparsers.add_parser("snapshot", help="Manage rolling vault snapshots")
@@ -1260,7 +1319,12 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     p_exp = subparsers.add_parser("export", help="Export credentials")
     p_exp.add_argument("output", nargs="?", type=Path, help="Output destination path")
-    p_exp.add_argument("--format", choices=["pvex", "encrypted-json", "csv", "env"], default="pvex", help="Export format")
+    p_exp.add_argument(
+        "--format",
+        choices=["pvex", "encrypted-json", "csv", "env", "xml", "keepass-xml"],
+        default="pvex",
+        help="Export format",
+    )
     p_exp.add_argument("--delimiter", default=",", help="Delimiter for CSV export")
     p_exp.add_argument("--passphrase", default="", help="Passphrase for encrypted-json export")
 
@@ -1269,12 +1333,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("file", type=Path, help="File to import")
     p_imp.add_argument(
         "--format",
-        choices=["auto", "csv", "json", "encrypted-json", "xml", "keepass"],
+        choices=["auto", "csv", "json", "encrypted-json", "xml", "keepass", "1password"],
         default="auto",
         help="Import format",
     )
     p_imp.add_argument("--on-conflict", choices=["skip", "rename", "overwrite"], default="rename", help="Conflict handling strategy")
     p_imp.add_argument("--shred", action="store_true", help="Securely shred source file after import")
+
+    # config
+    p_cfg = subparsers.add_parser("config", help="View or modify vault configuration")
+    p_cfg.add_argument("action", nargs="?", choices=["get", "set", "show"], help="Configuration action")
+    p_cfg.add_argument("key", nargs="?", default="", help="Configuration property key")
+    p_cfg.add_argument("value", nargs="?", default="", help="Configuration property value")
+    p_cfg.add_argument("--json", action="store_true", help="Output configuration as JSON")
 
     # doctor
     p_doc = subparsers.add_parser("doctor", help="Run vault diagnostics and health check")
@@ -1364,6 +1435,47 @@ def main(argv: Optional[List[str]] = None) -> int:
             copy_with_autoclear(secret_val, timeout=CLIPBOARD_TIMEOUT, ui_callbacks={"ok": ok})
         return 0
 
+    if args.command == "config":
+        action = getattr(args, "action", None)
+        if action == "get":
+            if not args.key:
+                err("Specify configuration key: vault config get <key>")
+                return 1
+            try:
+                val = get_config_value(args.key)
+                if getattr(args, "json", False):
+                    sys.stdout.write(json.dumps({args.key: val}) + "\n")
+                else:
+                    sys.stdout.write(f"{args.key} = {val}\n")
+                return 0
+            except KeyError as e:
+                err(str(e))
+                return 1
+        elif action == "set":
+            if not args.key or args.value is None:
+                err("Usage: vault config set <key> <value>")
+                return 1
+            try:
+                parsed_val = set_config_value(args.key, args.value)
+                ok(f"Configuration updated: {args.key} = {parsed_val}")
+                return 0
+            except (KeyError, ValueError) as e:
+                err(f"Configuration error: {e}")
+                return 1
+        else:
+            cfg = load_config()
+            if getattr(args, "json", False):
+                sys.stdout.write(json.dumps(cfg, indent=2) + "\n")
+                return 0
+            sys.stdout.write("\n  Vault Configuration Settings:\n")
+            sys.stdout.write("  " + "-" * 55 + "\n")
+            sys.stdout.write(f"  {'Setting Key':<28} {'Current Value'}\n")
+            sys.stdout.write("  " + "-" * 55 + "\n")
+            for k in sorted(cfg.keys()):
+                sys.stdout.write(f"  {k:<28} {cfg[k]}\n")
+            sys.stdout.write("  " + "-" * 55 + "\n\n")
+            return 0
+
     # Commands requiring unlock
     master_pwd = get_master_password(args)
 
@@ -1385,7 +1497,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Quick lookup: vault <query>
             query = " ".join(unknown)
             session, vault = unlock_vault(master_password=master_pwd)
-            if not session or not vault:
+            if session is None or vault is None:
                 return 1
             matches, _ = find_matches(vault, query)
             if not matches:
@@ -1399,7 +1511,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Commands requiring unlocked vault
     with file_lock():
         session, vault = unlock_vault(master_password=master_pwd)
-        if not session or not vault:
+        if session is None or vault is None:
             return 1
 
         if args.command == "get":
@@ -1416,6 +1528,50 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 1
             chosen = matches[0]
             entry = vault[chosen]
+            if getattr(args, "field", None):
+                fval = get_custom_field(entry, args.field)
+                if fval is None:
+                    err(f"Custom field '{args.field}' not found on '{chosen}'.")
+                    return 1
+                if getattr(args, "raw", False):
+                    sys.stdout.write(fval)
+                    sys.stdout.flush()
+                elif args.show:
+                    sys.stdout.write(f"{fval}\n")
+                else:
+                    copy_with_autoclear(fval, timeout=CLIPBOARD_TIMEOUT, ui_callbacks={"ok": ok})
+                    ok(f"Copied field '{args.field}' to clipboard.")
+                return 0
+
+            if getattr(args, "inspect", False):
+                sec = entry_secret(entry)
+                ent, crack = calculate_entropy(sec)
+                _, age_days = check_entry_rotation_needed(entry)
+                exp_str = entry.get("expires", "")
+                exp_days = days_until_expiry(exp_str) if exp_str else None
+                totp_present = bool(entry_totp(entry))
+                customs = entry_custom_fields(entry)
+                attachments = list_attachments(entry)
+                hist = entry.get("history", [])
+
+                sys.stdout.write(f"\n  Credential Inspection: {chosen}\n")
+                sys.stdout.write("  " + "-" * 50 + "\n")
+                sys.stdout.write(f"    Type:             {entry_type(entry)}\n")
+                sys.stdout.write(f"    Username:         {entry.get('username', '') or '—'}\n")
+                sys.stdout.write(f"    URL:              {entry.get('url', '') or '—'}\n")
+                sys.stdout.write(f"    Secret length:    {len(sec)} characters\n")
+                sys.stdout.write(f"    Shannon entropy:  {ent:.1f} bits\n")
+                sys.stdout.write(f"    Crack time:       {crack}\n")
+                sys.stdout.write(f"    Credential age:   {age_days if age_days > 0 else 'Unknown'} days\n")
+                exp_desc = f"{exp_str} ({exp_days} days remaining)" if exp_days is not None else "None"
+                sys.stdout.write(f"    Expiration:       {exp_desc}\n")
+                sys.stdout.write(f"    2FA / TOTP:       {'Configured' if totp_present else 'None'}\n")
+                sys.stdout.write(f"    Custom fields:    {len(customs)}\n")
+                sys.stdout.write(f"    Attachments:      {len(attachments)}\n")
+                sys.stdout.write(f"    History entries:  {len(hist) if isinstance(hist, list) else 0}\n")
+                sys.stdout.write("  " + "-" * 50 + "\n\n")
+                return 0
+
             if getattr(args, "check_age", False):
                 needs_rot, age_days = check_entry_rotation_needed(entry)
                 if needs_rot:
@@ -1436,6 +1592,168 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raw=getattr(args, "raw", False),
                 quiet=getattr(args, "quiet", False),
             )
+
+        elif args.command == "set-field":
+            matches, _ = find_matches(vault, args.name)
+            if not matches:
+                err(f"Entry '{args.name}' not found.")
+                return 1
+            chosen = matches[0]
+            entry = vault[chosen]
+            set_custom_field(entry, args.field_name, args.value)
+            save_vault(session, vault)
+            ok(f"Set custom field '{args.field_name}' on '{chosen}'.")
+            return 0
+
+        elif args.command == "put":
+            name = args.name.strip()
+            if not name:
+                err("Entry name cannot be empty.")
+                return 1
+            if name in vault and not getattr(args, "overwrite", False):
+                err(f"Entry '{name}' already exists. Use --overwrite to update.")
+                return 1
+
+            if name in vault:
+                entry = vault[name]
+            else:
+                entry = {"type": "password"}
+
+            if args.password:
+                entry["password"] = args.password
+            elif getattr(args, "generate", False) or "password" not in entry:
+                entry["password"] = generate_random_password(length=getattr(args, "length", 20))
+
+            if args.username:
+                entry["username"] = args.username
+            if args.url:
+                entry["url"] = args.url
+            if args.notes:
+                entry["notes"] = args.notes
+            if args.totp:
+                entry["totp_secret"] = args.totp
+            if args.tags:
+                entry["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+
+            if "created" not in entry:
+                entry["created"] = date.today().isoformat()
+
+            vault[name] = validate_entry(entry, name)
+            save_vault(session, vault)
+            sync_names_index(vault)
+            ok(f"Saved entry '{name}'.")
+            return 0
+
+        elif args.command == "attach":
+            action = args.action
+            matches, _ = find_matches(vault, args.name)
+            if not matches:
+                err(f"Entry '{args.name}' not found.")
+                return 1
+            chosen = matches[0]
+            entry = vault[chosen]
+
+            if action == "add":
+                if not args.file_or_name:
+                    err("Specify file path to attach: vault attach add <name> <file_path>")
+                    return 1
+                filepath = Path(args.file_or_name)
+                if not filepath.is_file():
+                    err(f"File not found: {filepath}")
+                    return 1
+                try:
+                    file_bytes = filepath.read_bytes()
+                    add_attachment(entry, filepath.name, file_bytes)
+                    save_vault(session, vault)
+                    ok(f"Attached '{filepath.name}' ({len(file_bytes)} bytes) to '{chosen}'.")
+                    return 0
+                except Exception as e:
+                    err(f"Failed to attach file: {e}")
+                    return 1
+
+            elif action == "get":
+                if not args.file_or_name:
+                    err("Specify attachment filename to extract: vault attach get <name> <filename>")
+                    return 1
+                att_bytes = get_attachment(entry, args.file_or_name)
+                if att_bytes is None:
+                    err(f"Attachment '{args.file_or_name}' not found on '{chosen}'.")
+                    return 1
+                out_path = getattr(args, "output", None) or Path.cwd() / args.file_or_name
+                secure_write(out_path, att_bytes)
+                ok(f"Extracted attachment to: {out_path}")
+                return 0
+
+            elif action == "list":
+                attachments = list_attachments(entry)
+                if not attachments:
+                    note(f"No attachments stored on '{chosen}'.")
+                    return 0
+                sys.stdout.write(f"\n  Attachments for {chosen}:\n")
+                sys.stdout.write("  " + "-" * 55 + "\n")
+                sys.stdout.write(f"  {'Filename':<30} {'Size':<12} {'Created'}\n")
+                sys.stdout.write("  " + "-" * 55 + "\n")
+                for a in attachments:
+                    sys.stdout.write(f"  {a['filename']:<30} {a['size']:<12} {a['created']}\n")
+                sys.stdout.write("  " + "-" * 55 + "\n\n")
+                return 0
+
+            elif action == "remove":
+                if not args.file_or_name:
+                    err("Specify attachment filename to remove: vault attach remove <name> <filename>")
+                    return 1
+                if remove_attachment(entry, args.file_or_name):
+                    save_vault(session, vault)
+                    ok(f"Removed attachment '{args.file_or_name}' from '{chosen}'.")
+                else:
+                    err(f"Attachment '{args.file_or_name}' not found on '{chosen}'.")
+                    return 1
+                return 0
+
+        elif args.command == "history":
+            matches, _ = find_matches(vault, args.name)
+            if not matches:
+                err(f"Entry '{args.name}' not found.")
+                return 1
+            chosen = matches[0]
+            entry = vault[chosen]
+
+            if getattr(args, "rollback", None) is not None:
+                idx = args.rollback
+                success, msg = rollback_password(entry, idx)
+                if success:
+                    save_vault(session, vault)
+                    ok(f"Rolled back password for '{chosen}': {msg}")
+                    return 0
+                else:
+                    err(f"Rollback failed: {msg}")
+                    return 1
+
+            hist = entry.get("history", [])
+            if not isinstance(hist, list) or not hist:
+                note(f"No password history recorded for '{chosen}'.")
+                return 0
+
+            if getattr(args, "json", False):
+                sys.stdout.write(json.dumps(hist, indent=2) + "\n")
+                return 0
+
+            sys.stdout.write(f"\n  Password History for {chosen}:\n")
+            sys.stdout.write("  " + "-" * 55 + "\n")
+            sys.stdout.write(f"  {'Index':<8} {'Date':<15} {'Length':<10} {'Reason'}\n")
+            sys.stdout.write("  " + "-" * 55 + "\n")
+            for idx, h in enumerate(hist):
+                if isinstance(h, dict):
+                    p_len = len(h.get("password", ""))
+                    h_date = h.get("date", "Unknown")
+                    h_reason = h.get("reason", "manual-change")
+                else:
+                    p_len = len(str(h))
+                    h_date = "Unknown"
+                    h_reason = "legacy"
+                sys.stdout.write(f"  [{idx:<6}] {h_date:<15} {p_len:<10} {h_reason}\n")
+            sys.stdout.write("  " + "-" * 55 + "\n\n")
+            return 0
 
         elif args.command == "search":
             if getattr(args, "regex", False):
@@ -1479,6 +1797,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     err(err_msg)
                     return 1
                 entries = {k: entries[k] for k in rx_matches if k in entries}
+            if getattr(args, "expired", False):
+                exp_entries = {}
+                for k, v in entries.items():
+                    exp_str = v.get("expires", "")
+                    if exp_str:
+                        d = days_until_expiry(exp_str)
+                        if d is not None and d < 0:
+                            exp_entries[k] = v
+                entries = exp_entries
+            if getattr(args, "overdue", False):
+                entries = {k: v for k, v in entries.items() if check_entry_rotation_needed(v, ROTATE_AFTER_DAYS)[0]}
             if args.tag:
                 req_tags = [t.strip().lower() for t in args.tag.split(",") if t.strip()]
                 entries = {k: v for k, v in entries.items() if any(rt in [t.lower() for t in v.get("tags", [])] for rt in req_tags)}
@@ -1544,7 +1873,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             ok(f"Printable Emergency Kit created: {p}")
 
         elif args.command == "backup":
-            if getattr(args, "verify", None):
+            if getattr(args, "check_all", False):
+                target_dir = getattr(args, "dir", None) or APP_DIR
+                all_results = verify_all_backups(target_dir, master_pwd)
+                if getattr(args, "json", False):
+                    serializable = [
+                        {k: (str(v) if isinstance(v, Path) else v) for k, v in r.items()}
+                        for r in all_results
+                    ]
+                    sys.stdout.write(json.dumps(serializable, indent=2) + "\n")
+                    return 0
+                if not all_results:
+                    note(f"No backup or snapshot files found in {target_dir}.")
+                    return 0
+                sys.stdout.write(f"\n  Backup and Snapshot Integrity Audit ({target_dir}):\n")
+                sys.stdout.write("  " + "-" * 75 + "\n")
+                sys.stdout.write(f"  {'Filename':<32} {'Size':<10} {'Header':<8} {'Decrypted':<10} {'Entries'}\n")
+                sys.stdout.write("  " + "-" * 75 + "\n")
+                for r in all_results:
+                    h_status = "Valid" if r["valid_header"] else "Invalid"
+                    d_status = "Pass" if r["decryptable"] else ("Fail" if r["decryptable"] is False else "N/A")
+                    cnt = str(r["entries_count"]) if r["decryptable"] else "—"
+                    sys.stdout.write(f"  {r['filename']:<32} {r['size']:<10} {h_status:<8} {d_status:<10} {cnt}\n")
+                sys.stdout.write("  " + "-" * 75 + "\n\n")
+                return 0
+            elif getattr(args, "verify", None):
                 ok_flag, msg, cnt = verify_backup(args.verify, master_pwd)
                 if ok_flag:
                     ok(f"Backup verified ({cnt} entries): {msg}")
@@ -1759,6 +2112,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dest = out_path or (Path.cwd() / ".env")
                 cnt = export_dotenv(vault, dest)
                 ok(f"Exported {cnt} secrets to: {dest}")
+            elif fmt in ("xml", "keepass-xml"):
+                dest = out_path or (Path.cwd() / "vault-export.xml")
+                export_keepass_xml(vault, dest)
+                ok(f"KeePass 2.x XML export written to: {dest}")
             else:
                 out = export_vault(session, vault, out_path)
                 ok(f"Encrypted backup created: {out}")
@@ -1784,6 +2141,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif fmt in ("xml", "keepass") or (fmt == "auto" and p.suffix.lower() == ".xml"):
                 added, skipped = import_keepass_xml(vault, session, p, on_conflict=args.on_conflict, auto_shred=args.shred)
                 ok(f"Imported {added} entries from KeePass XML ({skipped} skipped).")
+            elif fmt == "1password":
+                added, skipped = import_1password_csv(vault, session, p, on_conflict=args.on_conflict, auto_shred=args.shred)
+                ok(f"Imported {added} entries from 1Password export ({skipped} skipped).")
             elif p.suffix.lower() == ".json":
                 added, skipped = import_bitwarden_json(vault, session, p, conflict_mode=args.on_conflict, auto_shred=args.shred)
                 ok(f"Imported {added} entries from Bitwarden JSON ({skipped} skipped).")

@@ -278,7 +278,7 @@ Vault files are stored in a dedicated local directory with restricted user-only 
 The repository includes a comprehensive automated test suite covering cryptographic derivation, AEAD encryption, tamper detection, recovery keys, CLI commands, importers, exporters, and UI rendering:
 
 ```powershell
-# Run full automated test suite (120 tests)
+# Run full automated test suite (121 tests)
 python -m pytest
 
 # Run linting and style validation

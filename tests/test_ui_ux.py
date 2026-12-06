@@ -336,3 +336,31 @@ def test_trash_dialog_handles_list_structure(tmp_path, monkeypatch, capsys):
     assert "Restored 'OldService'" in out
     assert "OldService" in vault_data
 
+
+def test_clean_main_screen_and_menu_grid_alignment(capsys):
+    from vault.cli import print_menu_header, print_menu_options
+    from vault.ui import apply_theme, render_choice_list, render_menu_grid, visible_len
+
+    apply_theme("mono")
+    sample = {
+        "GitHub": {"type": "password", "username": "alice", "password": "StrongPassword!123"},
+        "AWS": {"type": "api_key", "api_key": "AKIA-TEST"},
+    }
+    print_menu_header("Shashank", sample)
+    print_menu_options()
+    screen_lines = [line for line in capsys.readouterr().out.splitlines() if "│" in line or "┌" in line or "└" in line]
+    assert len(screen_lines) >= 10
+    widths = {visible_len(line) for line in screen_lines}
+    assert len(widths) == 1  # Header box and 2-column menu grid share identical width
+
+    render_menu_grid("LEFT", [("1", "One")], "RIGHT", [("2", "Two")])
+    grid_out = capsys.readouterr().out
+    assert "[ 1] One" in grid_out
+    assert "[ 2] Two" in grid_out
+
+    render_choice_list("Submenu", [("1", "Action One"), ("0", "Back")])
+    sub_out = capsys.readouterr().out
+    assert "Submenu" in sub_out
+    assert "[ 1] Action One" in sub_out
+
+

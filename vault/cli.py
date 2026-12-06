@@ -134,10 +134,17 @@ from vault.storage import (
 from vault.ui import (
     ACCENT,
     BOLD,
+    BOX,
     ERR,
-    G_DOT,
+    G_BL,
+    G_BR,
     G_H,
+    G_ML,
+    G_MR,
     G_PROMPT,
+    G_TL,
+    G_TR,
+    G_V,
     HEAD,
     INV,
     MUTED,
@@ -160,6 +167,7 @@ from vault.ui import (
     note,
     ok,
     open_url,
+    pad_visible,
     pause,
     preview_themes,
     print_banner,
@@ -168,10 +176,12 @@ from vault.ui import (
     prompt_tags,
     render_badge,
     render_breadcrumbs,
+    render_choice_list,
     render_credential_card,
     render_diff,
     render_footer_shortcuts,
     render_health_gauge,
+    render_menu_grid,
     render_panel,
     render_qr_ascii,
     render_table,
@@ -179,6 +189,7 @@ from vault.ui import (
     strength_line,
     term_width,
     timed_input,
+    truncate_visible,
     warn,
     wipe_screen,
 )
@@ -458,49 +469,51 @@ def run_vault_app() -> int:
                 elif choice == "2":
                     add_api_key_dialog(vault, session)
                     pause()
-                elif choice == "3":
-                    import_dialog(vault, session)
-                    pause()
-                elif choice == "4":
+                elif choice == "3" or choice.lower() in ("s", "/"):
                     get_secret_dialog(vault, session)
                     pause()
-                elif choice == "5":
+                elif choice == "4":
                     edit_entry_dialog(vault, session)
                     pause()
-                elif choice == "6":
+                elif choice == "5":
                     delete_entry_dialog(vault, session)
                     pause()
-                elif choice == "7":
-                    trash_dialog(vault, session)
+                elif choice == "6":
+                    import_dialog(vault, session)
                     pause()
-                elif choice == "8":
+                elif choice == "7" or choice.lower() == "b":
+                    browse_vault_dialog(vault, session)
+                elif choice == "8" or choice.lower() == "h":
                     health_dashboard_dialog(vault)
                     pause()
                 elif choice == "9":
                     totp_generator_dialog(vault)
                     pause()
                 elif choice == "10":
-                    backup_export_dialog(vault, session)
+                    trash_dialog(vault, session)
                     pause()
                 elif choice == "11":
+                    backup_export_dialog(vault, session)
+                    pause()
+                elif choice == "12":
                     updated_sess = config_dialog(session, vault)
                     if updated_sess is not None:
                         session = updated_sess
                     pause()
-                elif choice == "12" or choice.lower() == "b":
-                    browse_vault_dialog(vault, session)
                 elif choice == "0" or choice.lower() == "q":
                     clear_screen()
                     note(f"Vault securely locked. Goodbye, {user_name}.\n")
                     return 0
                 else:
-                    time.sleep(0.5)
+                    time.sleep(0.35)
         finally:
             lock.stop()
             session.close()
 
 
 def print_menu_header(user_name: str, vault: Dict[str, Any]) -> None:
+    from vault.constants import VERSION
+
     h = collect_health(vault)
     score = calculate_health_score(h)
     gauge = render_health_gauge(score, width=10)
@@ -509,10 +522,16 @@ def print_menu_header(user_name: str, vault: Dict[str, Any]) -> None:
     rec_ok = get_recovery_status().get("configured", False)
     rec_badge = render_badge("Recovery: OK", "ok") if rec_ok else render_badge("Recovery: Off", "warn")
 
-    print(
-        f"\n  {BOLD}Password Vault{RST}  {MUTED}{G_DOT}  {user_name}  {G_DOT}  "
-        f"{len(vault)} entries ({totp_cnt} 2FA, {fav_cnt} fav)  {G_DOT}  {gauge}  {rec_badge}{RST}"
-    )
+    w = min(term_width() - 4, 74)
+    inner = w - 4
+
+    left_title = f"{BOLD}SECURE PASSWORD VAULT{RST} {MUTED}v{VERSION}{RST}"
+    right_user = f"{ACCENT}{user_name}{RST}"
+    gap_top = " " * max(1, inner - len(f"SECURE PASSWORD VAULT v{VERSION}") - len(user_name))
+
+    row_stats_l = f"{MUTED}Entries:{RST} {BOLD}{len(vault)}{RST} {MUTED}({fav_cnt} fav, {totp_cnt} 2FA){RST}"
+    gap_stats = " " * max(1, inner - len(f"Entries: {len(vault)} ({fav_cnt} fav, {totp_cnt} 2FA)") - (14 if rec_ok else 15))
+    row_health = f"{MUTED}Health:{RST}  {gauge}"
 
     alerts: List[str] = []
     if h["expired"]:
@@ -524,22 +543,46 @@ def print_menu_header(user_name: str, vault: Dict[str, Any]) -> None:
     if h["duplicates"]:
         alerts.append(f"{WARN}{len(h['duplicates'])} reused{RST}")
     if not rec_ok:
-        alerts.append(f"{WARN}setup Recovery Key via Settings (11){RST}")
-    if alerts:
-        print(f"  {MUTED}Alerts:{RST} {', '.join(alerts)}")
+        alerts.append(f"{WARN}setup Recovery Key (12){RST}")
 
-    print(f"  {MUTED}{G_H * (term_width() - 4)}{RST}\n")
+    print()
+    print(f"  {BOX}{G_TL}{G_H * (w - 2)}{G_TR}{RST}")
+    print(f"  {BOX}{G_V}{RST} {left_title}{gap_top}{right_user} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_ML}{G_H * (w - 2)}{G_MR}{RST}")
+    print(f"  {BOX}{G_V}{RST} {row_stats_l}{gap_stats}{rec_badge} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_V}{RST} {pad_visible(truncate_visible(row_health, inner), inner)} {BOX}{G_V}{RST}")
+    if alerts:
+        alert_str = f"{MUTED}Alerts:{RST}  {', '.join(alerts)}"
+        print(f"  {BOX}{G_V}{RST} {pad_visible(truncate_visible(alert_str, inner), inner)} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_BL}{G_H * (w - 2)}{G_BR}{RST}\n")
 
 
 def print_menu_options() -> None:
-    print(f"  {MUTED}ADD & IMPORT{RST}")
-    print(f"    {HEAD} 1{RST}  Add Password           {HEAD} 2{RST}  Add API Key            {HEAD} 3{RST}  Import (CSV/Bitwarden)")
-    print(f"\n  {MUTED}ACCESS & BROWSE{RST}")
-    print(f"    {HEAD} 4{RST}  Get Secret / Copy      {HEAD} 5{RST}  Edit Entry             {HEAD} 6{RST}  Delete to Trash")
-    print(f"    {HEAD}12{RST}  Browse All (Table)     {HEAD} 7{RST}  Trash & Recovery       {HEAD} 9{RST}  TOTP 2FA Authenticator")
-    print(f"\n  {MUTED}SECURITY & MAINTENANCE{RST}")
-    print(f"    {HEAD} 8{RST}  Health & Breach Audit  {HEAD}10{RST}  Backup & Recovery Kit  {HEAD}11{RST}  Settings & Password    {HEAD} 0{RST}  Lock & Exit\n")
-    render_footer_shortcuts([("1-12", "Select"), ("b", "Browse table"), ("0 / q", "Lock vault")])
+    left_items = [
+        ("1", "Add Password"),
+        ("2", "Add API Key"),
+        ("3", "Get / Copy Secret"),
+        ("4", "Edit Entry"),
+        ("5", "Delete Entry"),
+        ("6", "Import Credentials"),
+    ]
+    right_items = [
+        ("7", "Browse Vault (Table)"),
+        ("8", "Health & Breach Audit"),
+        ("9", "TOTP 2FA Authenticator"),
+        ("10", "Trash & Restore"),
+        ("11", "Backup & Recovery Kit"),
+        ("12", "Settings & Password"),
+    ]
+    render_menu_grid("CREDENTIALS", left_items, "VAULT & SECURITY", right_items)
+    render_footer_shortcuts([
+        ("1-12", "Select"),
+        ("s", "Search/Get"),
+        ("b", "Browse"),
+        ("h", "Audit"),
+        ("0 / q", "Lock & Exit"),
+    ])
+    print()
 
 
 def browse_vault_dialog(vault: Dict[str, Any], session: Session) -> None:
@@ -940,14 +983,17 @@ def totp_generator_dialog(vault: Dict[str, Any]) -> None:
 
 
 def backup_export_dialog(vault: Dict[str, Any], session: Session) -> None:
-    print_header("Backup, Export & Emergency Kit")
+    render_breadcrumbs("Vault", "Backup & Recovery")
     rec_status = get_recovery_status()
     rec_label = "Configured" if rec_status.get("configured") else "Not Configured"
-    print(f"    {HEAD}1{RST}  Create Encrypted Backup")
-    print(f"    {HEAD}2{RST}  Export .env Configuration")
-    print(f"    {HEAD}3{RST}  Generate Printable Emergency Recovery Kit")
-    print(f"    {HEAD}4{RST}  Setup / Rotate Master Password Recovery Key ({rec_label})")
-    sub = prompt("Select option [1-4]: ").strip()
+    render_choice_list("Backup, Export & Recovery", [
+        ("1", "Create Encrypted Backup (.pvex)"),
+        ("2", "Export .env Configuration"),
+        ("3", "Generate Printable Emergency Recovery Kit"),
+        ("4", f"Setup / Rotate Master Recovery Key ({rec_label})"),
+        ("0", "Back to Main Menu"),
+    ])
+    sub = prompt("Select option [1-4, 0]: ").strip()
     if sub == "1":
         out = export_vault(session, vault)
         ok(f"Encrypted backup saved to: {out}")
@@ -985,19 +1031,25 @@ def import_dialog(vault: Dict[str, Any], session: Session) -> None:
 
 
 def config_dialog(session: Session, vault: Optional[Dict[str, Any]] = None) -> Optional[Session]:
-    print_header("Vault Settings")
+    render_breadcrumbs("Vault", "Settings")
     cfg = load_config()
     rec_status = get_recovery_status()
-    print(f"  1. Theme:                    {cfg.get('theme', 'auto')}")
-    print(f"  2. Clipboard Timeout:        {CLIPBOARD_TIMEOUT}s")
-    print(f"  3. Inactivity Lock:          {AUTO_LOCK_SECONDS}s")
+    items: List[Tuple[str, str]] = [
+        ("1", f"Theme                     {cfg.get('theme', 'auto')}"),
+        ("2", f"Clipboard Timeout         {CLIPBOARD_TIMEOUT}s"),
+        ("3", f"Inactivity Lock           {AUTO_LOCK_SECONDS}s"),
+    ]
     if is_dpapi_available():
-        print(f"  4. Windows Quick PIN:        {'Enabled' if cfg.get('quick_unlock_enabled') else 'Disabled'}")
-    print(f"  5. Master Recovery Key:      {'Configured' if rec_status.get('configured') else 'Not Configured'}")
+        qu_lbl = "Enabled" if cfg.get("quick_unlock_enabled") else "Disabled"
+        items.append(("4", f"Windows Quick PIN         {qu_lbl}"))
+    rk_lbl = "Configured" if rec_status.get("configured") else "Not Configured"
+    items.append(("5", f"Master Recovery Key       {rk_lbl}"))
     if vault is not None:
-        print("  6. Change Master Password")
+        items.append(("6", "Change Master Password"))
+    items.append(("0", "Back to Main Menu"))
 
-    sub = prompt("Select setting to update (or Enter to cancel): ").strip()
+    render_choice_list("Vault Settings & Security", items)
+    sub = prompt("Select setting to update (or 0/Enter to cancel): ").strip()
     if sub == "1":
         preview_themes()
         th = prompt(f"Choose theme ({'/'.join(THEME_NAMES)}/auto): ").strip().lower()

@@ -322,15 +322,15 @@ def confirm_action(prompt_text: str, default: bool = False, danger: bool = False
 def print_banner() -> None:
     from vault.constants import CREATOR_NAME, VERSION
 
-    w = term_width() - 4
+    w = min(term_width() - 4, 74)
+    inner = w - 2
     print()
-    print(f"  {HEAD}{G_TL}{G_H * w}{G_TR}{RST}")
+    print(f"  {HEAD}{G_TL}{G_H * inner}{G_TR}{RST}")
     title = f"SECURE PASSWORD VAULT  v{VERSION}"
     sub = f"Zero-trust, local-first encrypted storage  ·  by {CREATOR_NAME}"
-    print(f"  {HEAD}{G_V}{RST}  {BOLD}{title:<{w - 2}}{RST}{HEAD}{G_V}{RST}")
-    print(f"  {HEAD}{G_V}{RST}  {MUTED}{sub:<{w - 2}}{RST}{HEAD}{G_V}{RST}")
-    print(f"  {HEAD}{G_BL}{G_H * w}{G_BR}{RST}")
-    print()
+    print(f"  {HEAD}{G_V}{RST} {pad_visible(f'{BOLD}{truncate_visible(title, inner - 2)}{RST}', inner - 2)} {HEAD}{G_V}{RST}")
+    print(f"  {HEAD}{G_V}{RST} {pad_visible(f'{MUTED}{truncate_visible(sub, inner - 2)}{RST}', inner - 2)} {HEAD}{G_V}{RST}")
+    print(f"  {HEAD}{G_BL}{G_H * inner}{G_BR}{RST}\n")
 
 
 def print_header(title: str) -> None:
@@ -760,6 +760,63 @@ def render_footer_shortcuts(shortcuts: List[Tuple[str, str]]) -> None:
         return
     rendered = [f"{HEAD}[{k}]{RST} {MUTED}{desc}{RST}" for k, desc in shortcuts]
     print(f"  {'  '.join(rendered)}")
+
+
+def render_menu_grid(
+    left_title: str,
+    left_items: List[Tuple[str, str]],
+    right_title: str,
+    right_items: List[Tuple[str, str]],
+    width: Optional[int] = None,
+) -> None:
+    """Render a crisp, symmetrically aligned two-column bordered menu box."""
+    w = min(width or (term_width() - 4), 74)
+    inner = max(56, w - 2)
+    col_w = (inner - 3) // 2  # left_col + " │ " + right_col
+    left_pad_w = col_w - 1
+    right_pad_w = inner - col_w - 4
+
+    print(f"  {BOX}{G_TL}{G_H * (col_w + 1)}{G_TT}{G_H * (inner - col_w - 2)}{G_TR}{RST}")
+    l_hdr = pad_visible(f"{BOLD}{HEAD}{truncate_visible(left_title, left_pad_w)}{RST}", left_pad_w)
+    r_hdr = pad_visible(f"{BOLD}{HEAD}{truncate_visible(right_title, right_pad_w)}{RST}", right_pad_w)
+    print(f"  {BOX}{G_V}{RST} {l_hdr} {BOX}{G_V}{RST} {r_hdr} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_ML}{G_H * (col_w + 1)}{G_CROSS}{G_H * (inner - col_w - 2)}{G_MR}{RST}")
+
+    max_rows = max(len(left_items), len(right_items))
+    for i in range(max_rows):
+        if i < len(left_items):
+            k_l, lbl_l = left_items[i]
+            txt_l = f"{HEAD}[{k_l:>2}]{RST} {truncate_visible(lbl_l, left_pad_w - 5)}"
+        else:
+            txt_l = ""
+        if i < len(right_items):
+            k_r, lbl_r = right_items[i]
+            txt_r = f"{HEAD}[{k_r:>2}]{RST} {truncate_visible(lbl_r, right_pad_w - 5)}"
+        else:
+            txt_r = ""
+        c_l = pad_visible(txt_l, left_pad_w)
+        c_r = pad_visible(txt_r, right_pad_w)
+        print(f"  {BOX}{G_V}{RST} {c_l} {BOX}{G_V}{RST} {c_r} {BOX}{G_V}{RST}")
+
+    print(f"  {BOX}{G_BL}{G_H * (col_w + 1)}{G_BT}{G_H * (inner - col_w - 2)}{G_BR}{RST}\n")
+
+
+def render_choice_list(
+    title: str,
+    items: List[Tuple[str, str]],
+    width: Optional[int] = None,
+) -> None:
+    """Render a clean single-column bordered menu box for dialogs and settings."""
+    w = min(width or (term_width() - 4), 74)
+    inner = max(40, w - 4)
+    print()
+    print(f"  {BOX}{G_TL}{G_H * (w - 2)}{G_TR}{RST}")
+    print(f"  {BOX}{G_V}{RST} {pad_visible(f'{BOLD}{HEAD}{truncate_visible(title, inner)}{RST}', inner)} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_ML}{G_H * (w - 2)}{G_MR}{RST}")
+    for key_lbl, desc in items:
+        row_txt = f"{HEAD}[{key_lbl:>2}]{RST} {truncate_visible(desc, inner - 6)}"
+        print(f"  {BOX}{G_V}{RST} {pad_visible(row_txt, inner)} {BOX}{G_V}{RST}")
+    print(f"  {BOX}{G_BL}{G_H * (w - 2)}{G_BR}{RST}\n")
 
 
 def prompt_tags(existing_tags: List[str], current: Optional[List[str]] = None) -> List[str]:

@@ -158,7 +158,10 @@ def take_snapshot(
 # Tamper-Resistant Failed Attempt Tracking (Improvement #6)
 # ---------------------------------------------------------------------------
 def _get_machine_secret() -> bytes:
-    """Derive local machine secret for HMAC signing attempt tracking."""
+    """Derive local machine secret for HMAC signing attempt tracking via PBKDF2HMAC."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
     guid = ""
     if os.name == "nt":
         try:
@@ -173,7 +176,14 @@ def _get_machine_secret() -> bytes:
             pass
     if not guid:
         guid = f"{os.environ.get('COMPUTERNAME', '')}-{os.environ.get('USERNAME', '')}-{_app_dir_path()}"
-    return hashlib.sha256(guid.encode("utf-8")).digest()
+
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"password-vault-lockout-hmac-v1",
+        iterations=10_000,
+    )
+    return kdf.derive(guid.encode("utf-8"))
 
 
 def _read_attempts() -> Dict[str, Any]:

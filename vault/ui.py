@@ -528,8 +528,12 @@ def render_diff(old_entry: Dict[str, Any], new_entry: Dict[str, Any]) -> None:
         v_new = new_entry.get(k)
         if v_old != v_new:
             is_secret = "password" in k or "api_key" in k or "totp" in k
-            s_old = mask_secret(str(v_old)) if is_secret and v_old else str(v_old if v_old is not None and v_old != "" else G_EMPTY)
-            s_new = mask_secret(str(v_new)) if is_secret and v_new else str(v_new if v_new is not None and v_new != "" else G_EMPTY)
+            if is_secret:
+                s_old = G_DOT * len(str(v_old)) if v_old else G_EMPTY
+                s_new = G_DOT * len(str(v_new)) if v_new else G_EMPTY
+            else:
+                s_old = str(v_old if v_old is not None and v_old != "" else G_EMPTY)
+                s_new = str(v_new if v_new is not None and v_new != "" else G_EMPTY)
             changes.append((k, s_old, s_new))
 
     if not changes:

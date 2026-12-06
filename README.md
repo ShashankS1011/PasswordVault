@@ -132,6 +132,7 @@ vault totp GitHub
 | Command | Description |
 | --- | --- |
 | `vault list` | List all entry names in alphabetical order |
+| `vault list --table` | Render a bordered credential table with 2FA, tags, and strength |
 | `vault list --compact` | Single-line dense view with usernames and tags |
 | `vault list --fav` | Filter entries flagged as favorites |
 | `vault list --tag <tags>` | Filter entries matching comma-separated tags |
@@ -224,7 +225,7 @@ vault totp GitHub
 | --- | --- |
 | `vault run KEY1 [KEY2...] -- <command>` | Inject decrypted secrets as environment variables into process |
 | `vault completion <shell>` | Generate shell completion (`powershell`, `bash`, `zsh`, `fish`) |
-| `vault config [show\|get\|set] [key] [val]` | Granular CLI configuration management (`--json`) |
+| `vault config [show\|get\|set\|themes] [key] [val]` | Granular CLI configuration management and theme palette preview (`--json`) |
 
 ---
 
@@ -277,7 +278,7 @@ Vault files are stored in a dedicated local directory with restricted user-only 
 The repository includes a comprehensive automated test suite covering cryptographic derivation, AEAD encryption, tamper detection, recovery keys, CLI commands, importers, exporters, and UI rendering:
 
 ```powershell
-# Run full automated test suite (115 tests)
+# Run full automated test suite (120 tests)
 python -m pytest
 
 # Run linting and style validation

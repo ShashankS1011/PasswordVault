@@ -6,6 +6,7 @@ import ctypes
 import getpass
 import math
 import os
+import re
 import shutil
 import string
 import sys
@@ -31,7 +32,65 @@ G_EMPTY = "—"
 G_TL, G_TR, G_BL, G_BR = "┌", "┐", "└", "┘"
 G_H, G_V = "─", "│"
 G_ML, G_MR = "├", "┤"
+G_TT, G_BT = "┬", "┴"
 G_CROSS = "┼"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI SGR escape sequences from text."""
+    return _ANSI_RE.sub("", text)
+
+
+def visible_len(text: str) -> int:
+    """Return printable column width of text excluding ANSI escape sequences."""
+    return len(strip_ansi(text))
+
+
+def truncate_visible(text: str, max_len: int) -> str:
+    """Truncate text cleanly by visible characters while preserving ANSI color sequences."""
+    if max_len <= 0:
+        return ""
+    if visible_len(text) <= max_len:
+        return text
+    cutoff = max_len - 3 if max_len > 3 else max_len
+    out: List[str] = []
+    vis = 0
+    pos = 0
+    has_ansi = False
+    for match in _ANSI_RE.finditer(text):
+        chunk = text[pos : match.start()]
+        for ch in chunk:
+            if vis < cutoff:
+                out.append(ch)
+                vis += 1
+        out.append(match.group(0))
+        has_ansi = True
+        pos = match.end()
+        if vis >= cutoff:
+            break
+    if vis < cutoff:
+        for ch in text[pos:]:
+            if vis >= cutoff:
+                break
+            out.append(ch)
+            vis += 1
+    suffix = "..." if max_len > 3 else ""
+    if has_ansi:
+        return "".join(out) + suffix + "\033[0m"
+    return "".join(out) + suffix
+
+
+def pad_visible(text: str, width: int, align: str = "left") -> str:
+    """Pad styled string to exact visible width."""
+    vlen = visible_len(text)
+    if vlen >= width:
+        return text
+    spaces = " " * (width - vlen)
+    if align == "right":
+        return spaces + text
+    return text + spaces
 
 # ---------------------------------------------------------------------------
 # Theme System & Auto-Detection (Improvement #33)
@@ -484,6 +543,121 @@ def render_diff(old_entry: Dict[str, Any], new_entry: Dict[str, Any]) -> None:
     print()
 
 
+def render_badge(text: str, variant: str = "info") -> str:
+    """Render a compact status badge styled with the active theme."""
+    color_map = {
+        "ok": OK,
+        "success": OK,
+        "warn": WARN,
+        "warning": WARN,
+        "err": ERR,
+        "danger": ERR,
+        "error": ERR,
+        "accent": ACCENT,
+        "info": HEAD,
+        "muted": MUTED,
+    }
+    color = color_map.get(variant.lower(), HEAD)
+    return f"{color}[{text}]{RST}"
+
+
+def render_panel(
+    title: str,
+    lines: List[str],
+    width: Optional[int] = None,
+    border_color: Optional[str] = None,
+) -> None:
+    """Render a framed panel with aligned ANSI-safe borders."""
+    b_col = border_color if border_color is not None else BOX
+    panel_w = min(width or (term_width() - 4), 92)
+    inner_w = max(20, panel_w - 4)
+
+    print()
+    print(f"  {b_col}{G_TL}{G_H * (panel_w - 2)}{G_TR}{RST}")
+    hdr = pad_visible(f"{BOLD}{truncate_visible(title, inner_w)}{RST}", inner_w)
+    print(f"  {b_col}{G_V}{RST} {hdr} {b_col}{G_V}{RST}")
+    print(f"  {b_col}{G_ML}{G_H * (panel_w - 2)}{G_MR}{RST}")
+    for raw_line in lines:
+        trimmed = truncate_visible(str(raw_line), inner_w)
+        padded = pad_visible(trimmed, inner_w)
+        print(f"  {b_col}{G_V}{RST} {padded} {b_col}{G_V}{RST}")
+    print(f"  {b_col}{G_BL}{G_H * (panel_w - 2)}{G_BR}{RST}")
+    print()
+
+
+def render_table(
+    headers: List[str],
+    rows: List[List[Any]],
+    title: Optional[str] = None,
+    alignments: Optional[List[str]] = None,
+    max_col_width: int = 34,
+) -> None:
+    """Render an ANSI-safe Unicode box-drawn table constrained cleanly to terminal width."""
+    if not headers:
+        return
+    num_cols = len(headers)
+    aligns = alignments or ["left"] * num_cols
+
+    str_rows = [
+        [str(row[i]) if i < len(row) else "" for i in range(num_cols)]
+        for row in rows
+    ]
+
+    widths: List[int] = []
+    for c in range(num_cols):
+        cell_widths = [visible_len(headers[c])] + [visible_len(r[c]) for r in str_rows]
+        widths.append(min(max(cell_widths), max_col_width))
+
+    # Shrink widest columns proportionally if total width exceeds terminal width
+    max_total = max(48, term_width() - 4)
+    while sum(widths) + (3 * num_cols) + 1 > max_total:
+        widest_idx = max(range(num_cols), key=lambda idx: widths[idx])
+        if widths[widest_idx] <= 8:
+            break
+        widths[widest_idx] -= 1
+
+    if title:
+        print(f"\n  {HEAD}{BOLD}{title}{RST}")
+
+    top_border = G_TL + G_TT.join(G_H * (w + 2) for w in widths) + G_TR
+    mid_border = G_ML + G_CROSS.join(G_H * (w + 2) for w in widths) + G_MR
+    bot_border = G_BL + G_BT.join(G_H * (w + 2) for w in widths) + G_BR
+
+    print(f"  {BOX}{top_border}{RST}")
+    hdr_cells = []
+    for c in range(num_cols):
+        cell = pad_visible(truncate_visible(headers[c], widths[c]), widths[c], aligns[c])
+        hdr_cells.append(f" {BOLD}{HEAD}{cell}{RST} ")
+    print(f"  {BOX}{G_V}{RST}" + f"{BOX}{G_V}{RST}".join(hdr_cells) + f"{BOX}{G_V}{RST}")
+    print(f"  {BOX}{mid_border}{RST}")
+
+    for r in str_rows:
+        row_cells = []
+        for c in range(num_cols):
+            cell = pad_visible(truncate_visible(r[c], widths[c]), widths[c], aligns[c])
+            row_cells.append(f" {cell} ")
+        print(f"  {BOX}{G_V}{RST}" + f"{BOX}{G_V}{RST}".join(row_cells) + f"{BOX}{G_V}{RST}")
+
+    print(f"  {BOX}{bot_border}{RST}\n")
+
+
+def preview_themes() -> None:
+    """Render a side-by-side color palette preview of all built-in terminal themes."""
+    print_header("Built-In Terminal Themes")
+    rows: List[List[str]] = []
+    for t_name, t in THEMES.items():
+        sample_ok = f"{t['OK']}[OK]{t['RST']}"
+        sample_warn = f"{t['WARN']}[WARN]{t['RST']}"
+        sample_err = f"{t['ERR']}[ERR]{t['RST']}"
+        sample_head = f"{t['HEAD']}{t['BOLD']}Heading{t['RST']}"
+        rows.append([
+            f"{t['ACCENT']}{t_name}{t['RST']}",
+            sample_head,
+            f"{sample_ok} {sample_warn} {sample_err}",
+        ])
+    render_table(["Theme", "Accent", "Badges"], rows)
+
+
 def render_credential_card(
     name: str,
     entry: Dict[str, Any],
@@ -491,59 +665,72 @@ def render_credential_card(
 ) -> None:
     """Render structured card with aligned borders and highlighted fields."""
     from vault.features.totp import generate_totp
-    from vault.models import entry_custom_fields, entry_secret, entry_totp, entry_type
+    from vault.models import (
+        entry_custom_fields,
+        entry_is_favorite,
+        entry_secret,
+        entry_totp,
+        entry_type,
+        list_attachments,
+    )
 
-    width = min(term_width() - 4, 76)
-    content_w = width - 4
+    width = min(term_width() - 4, 78)
+    content_w = max(36, width - 4)
+    val_w = max(18, content_w - 14)
 
     etype = entry_type(entry)
     secret_val = entry_secret(entry)
     masked_val = secret_val if show_secret else mask_secret(secret_val)
+    fav_badge = f" {WARN}*{RST}" if entry_is_favorite(entry) else ""
 
     print()
     print(f"  {BOX}{G_TL}{G_H * (width - 2)}{G_TR}{RST}")
-    hdr_left = f"{BOLD}{name}{RST}"
-    hdr_right = f"{MUTED}[type: {HEAD}{etype}{MUTED}]{RST}"
-    pad = content_w - (len(name) + len(f"[type: {etype}]"))
-    pad_str = " " * max(1, pad)
-    print(f"  {BOX}{G_V}{RST} {hdr_left}{pad_str}{hdr_right} {BOX}{G_V}{RST}")
+    hdr_right = f"{MUTED}[{HEAD}{etype}{MUTED}]{RST}"
+    right_len = visible_len(hdr_right)
+    max_name_w = max(8, content_w - right_len - 3)
+    hdr_left = f"{BOLD}{truncate_visible(name, max_name_w)}{RST}{fav_badge}"
+    gap = max(1, content_w - visible_len(hdr_left) - right_len)
+    print(f"  {BOX}{G_V}{RST} {hdr_left}{' ' * gap}{hdr_right} {BOX}{G_V}{RST}")
     print(f"  {BOX}{G_ML}{G_H * (width - 2)}{G_MR}{RST}")
 
-    rows: List[Tuple[str, str, int]] = []
+    rows: List[Tuple[str, str]] = []
     if entry.get("username"):
-        rows.append(("Username", f"{BOLD}{entry['username']}{RST}", len(str(entry["username"]))))
+        rows.append(("Username", f"{BOLD}{truncate_visible(str(entry['username']), val_w)}{RST}"))
     if secret_val:
         label = "API Key" if etype == "api_key" else "Password"
-        rows.append((label, f"{ACCENT}{masked_val}{RST}", len(masked_val)))
+        rows.append((label, f"{ACCENT}{truncate_visible(masked_val, val_w)}{RST}"))
+        grade, g_col = check_password_strength(secret_val)
+        ent_bits, crack_t = calculate_entropy(secret_val)
+        rows.append(("Strength", f"{g_col}{grade}{RST} {MUTED}({ent_bits} bits, {crack_t}){RST}"))
     if entry.get("url"):
-        rows.append(("URL", f"{HEAD}{entry['url']}{RST}", len(str(entry["url"]))))
+        rows.append(("URL", f"{HEAD}{truncate_visible(str(entry['url']), val_w)}{RST}"))
     totp_seed = entry_totp(entry)
     if totp_seed:
         code, rem = generate_totp(totp_seed)
-        totp_txt = f"{OK}{code[:3]} {code[3:]}{RST} {MUTED}({rem}s left){RST}"
-        rows.append(("TOTP (2FA)", totp_txt, len(f"{code[:3]} {code[3:]} ({rem}s left)")))
+        rem_col = ERR if rem <= 5 else OK
+        totp_txt = f"{OK}{code[:3]} {code[3:]}{RST} {rem_col}({rem}s left){RST}"
+        rows.append(("TOTP (2FA)", totp_txt))
     if entry.get("tags"):
         tag_str = ", ".join(entry["tags"])
-        rows.append(("Tags", f"{MUTED}{tag_str}{RST}", len(tag_str)))
+        rows.append(("Tags", f"{MUTED}{truncate_visible(tag_str, val_w)}{RST}"))
     if entry.get("created"):
-        rows.append(("Created", str(entry["created"]), len(str(entry["created"]))))
+        rows.append(("Created", str(entry["created"])))
     if entry.get("expires"):
-        rows.append(("Expires", f"{WARN}{entry['expires']}{RST}", len(str(entry["expires"]))))
+        rows.append(("Expires", f"{WARN}{entry['expires']}{RST}"))
+    atts = list_attachments(entry)
+    if atts:
+        rows.append(("Attachments", f"{HEAD}{len(atts)} file(s){RST}"))
     if entry.get("notes"):
-        notes_str = str(entry["notes"])
-        if len(notes_str) > content_w - 16:
-            notes_str = notes_str[: content_w - 19] + "..."
-        rows.append(("Notes", notes_str, len(notes_str)))
+        notes_str = truncate_visible(str(entry["notes"]).replace("\n", " "), val_w)
+        rows.append(("Notes", notes_str))
 
     for k, v in entry_custom_fields(entry).items():
-        v_str = str(v)
-        rows.append((k, v_str, len(v_str)))
+        rows.append((truncate_visible(str(k), 12), truncate_visible(str(v), val_w)))
 
-    for label, val_styled, raw_len in rows:
-        label_col = f"{MUTED}{label:<12}:{RST}"
-        avail = content_w - 14
-        extra = max(0, avail - raw_len)
-        print(f"  {BOX}{G_V}{RST} {label_col} {val_styled}{' ' * extra} {BOX}{G_V}{RST}")
+    for label, val_styled in rows:
+        label_col = f"{MUTED}{truncate_visible(label, 12):<12}:{RST}"
+        cell = pad_visible(truncate_visible(val_styled, val_w), val_w)
+        print(f"  {BOX}{G_V}{RST} {label_col} {cell} {BOX}{G_V}{RST}")
 
     print(f"  {BOX}{G_BL}{G_H * (width - 2)}{G_BR}{RST}")
     print()

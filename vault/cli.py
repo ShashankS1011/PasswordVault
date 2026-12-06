@@ -94,6 +94,7 @@ from vault.models import (
     entry_custom_fields,
     entry_is_favorite,
     entry_secret,
+    entry_tags,
     entry_totp,
     entry_type,
     get_attachment,
@@ -123,7 +124,6 @@ from vault.storage import (
     restore_from_trash,
     restore_snapshot,
     save_config,
-    save_trash,
     secure_write,
     set_config_value,
     sync_names_index,
@@ -150,6 +150,7 @@ from vault.ui import (
     apply_theme,
     calculate_entropy,
     character_breakdown,
+    check_password_strength,
     clear_screen,
     confirm,
     confirm_action,
@@ -160,16 +161,20 @@ from vault.ui import (
     ok,
     open_url,
     pause,
+    preview_themes,
     print_banner,
     print_header,
     prompt,
     prompt_tags,
+    render_badge,
     render_breadcrumbs,
     render_credential_card,
     render_diff,
     render_footer_shortcuts,
     render_health_gauge,
+    render_panel,
     render_qr_ascii,
+    render_table,
     secret_prompt,
     strength_line,
     term_width,
@@ -482,7 +487,9 @@ def run_vault_app() -> int:
                     if updated_sess is not None:
                         session = updated_sess
                     pause()
-                elif choice == "0":
+                elif choice == "12" or choice.lower() == "b":
+                    browse_vault_dialog(vault, session)
+                elif choice == "0" or choice.lower() == "q":
                     clear_screen()
                     note(f"Vault securely locked. Goodbye, {user_name}.\n")
                     return 0
@@ -497,19 +504,125 @@ def print_menu_header(user_name: str, vault: Dict[str, Any]) -> None:
     h = collect_health(vault)
     score = calculate_health_score(h)
     gauge = render_health_gauge(score, width=10)
-    print(f"\n  {BOLD}Password Vault{RST}  {MUTED}{G_DOT}  {user_name}  {G_DOT}  {len(vault)} entries  {G_DOT}  {gauge}{RST}")
+    totp_cnt = sum(1 for v in vault.values() if entry_totp(v))
+    fav_cnt = sum(1 for v in vault.values() if entry_is_favorite(v))
+    rec_ok = get_recovery_status().get("configured", False)
+    rec_badge = render_badge("Recovery: OK", "ok") if rec_ok else render_badge("Recovery: Off", "warn")
+
+    print(
+        f"\n  {BOLD}Password Vault{RST}  {MUTED}{G_DOT}  {user_name}  {G_DOT}  "
+        f"{len(vault)} entries ({totp_cnt} 2FA, {fav_cnt} fav)  {G_DOT}  {gauge}  {rec_badge}{RST}"
+    )
+
+    alerts: List[str] = []
+    if h["expired"]:
+        alerts.append(f"{ERR}{len(h['expired'])} expired{RST}")
+    if h["expiring"]:
+        alerts.append(f"{WARN}{len(h['expiring'])} expiring soon{RST}")
+    if h["weak"]:
+        alerts.append(f"{WARN}{len(h['weak'])} weak{RST}")
+    if h["duplicates"]:
+        alerts.append(f"{WARN}{len(h['duplicates'])} reused{RST}")
+    if not rec_ok:
+        alerts.append(f"{WARN}setup Recovery Key via Settings (11){RST}")
+    if alerts:
+        print(f"  {MUTED}Alerts:{RST} {', '.join(alerts)}")
+
     print(f"  {MUTED}{G_H * (term_width() - 4)}{RST}\n")
 
 
 def print_menu_options() -> None:
     print(f"  {MUTED}ADD & IMPORT{RST}")
     print(f"    {HEAD} 1{RST}  Add Password           {HEAD} 2{RST}  Add API Key            {HEAD} 3{RST}  Import (CSV/Bitwarden)")
-    print(f"\n  {MUTED}ACCESS & ORGANIZE{RST}")
+    print(f"\n  {MUTED}ACCESS & BROWSE{RST}")
     print(f"    {HEAD} 4{RST}  Get Secret / Copy      {HEAD} 5{RST}  Edit Entry             {HEAD} 6{RST}  Delete to Trash")
-    print(f"    {HEAD} 7{RST}  Trash & Recovery       {HEAD} 8{RST}  Health & Breach Audit  {HEAD} 9{RST}  TOTP 2FA Authenticator")
-    print(f"\n  {MUTED}MAINTENANCE & SECURITY{RST}")
-    print(f"    {HEAD}10{RST}  Backup & Export        {HEAD}11{RST}  Settings & Quick PIN   {HEAD} 0{RST}  Lock & Exit\n")
-    render_footer_shortcuts([("1-11", "Select"), ("0", "Lock vault")])
+    print(f"    {HEAD}12{RST}  Browse All (Table)     {HEAD} 7{RST}  Trash & Recovery       {HEAD} 9{RST}  TOTP 2FA Authenticator")
+    print(f"\n  {MUTED}SECURITY & MAINTENANCE{RST}")
+    print(f"    {HEAD} 8{RST}  Health & Breach Audit  {HEAD}10{RST}  Backup & Recovery Kit  {HEAD}11{RST}  Settings & Password    {HEAD} 0{RST}  Lock & Exit\n")
+    render_footer_shortcuts([("1-12", "Select"), ("b", "Browse table"), ("0 / q", "Lock vault")])
+
+
+def browse_vault_dialog(vault: Dict[str, Any], session: Session) -> None:
+    """Interactive filterable table browser for vault credentials."""
+    filter_mode = "all"
+    search_term = ""
+
+    while True:
+        clear_screen()
+        render_breadcrumbs("Vault", "Browse Entries")
+        names = sorted(vault.keys(), key=lambda k: (not entry_is_favorite(vault[k]), k.lower()))
+        if filter_mode == "fav":
+            names = [n for n in names if entry_is_favorite(vault[n])]
+        elif filter_mode == "totp":
+            names = [n for n in names if entry_totp(vault[n])]
+        if search_term:
+            q = search_term.lower()
+            names = [
+                n for n in names
+                if q in n.lower()
+                or q in str(vault[n].get("username", "")).lower()
+                or any(q in t.lower() for t in entry_tags(vault[n]))
+            ]
+
+        if not names:
+            warn("No entries match the current filter.")
+        else:
+            rows: List[List[str]] = []
+            for idx, name in enumerate(names, 1):
+                e = vault[name]
+                sec = entry_secret(e)
+                grade, g_col = check_password_strength(sec)
+                fav_mark = f"{WARN}*{RST} " if entry_is_favorite(e) else ""
+                totp_txt = render_badge("2FA", "ok") if entry_totp(e) else f"{MUTED}-{RST}"
+                tag_txt = ", ".join(entry_tags(e)) or "-"
+                rows.append([
+                    str(idx),
+                    f"{fav_mark}{BOLD}{name}{RST}",
+                    e.get("username", "") or "-",
+                    entry_type(e),
+                    totp_txt,
+                    tag_txt,
+                    f"{g_col}{grade}{RST}",
+                ])
+            filter_label = f"filter={filter_mode}" + (f", query='{search_term}'" if search_term else "")
+            render_table(["#", "Name", "Username", "Type", "2FA", "Tags", "Strength"], rows, title=f"Vault Entries ({len(names)} shown, {filter_label})")
+
+        render_footer_shortcuts([
+            ("1-N", "Inspect / Copy"),
+            ("/", "Search"),
+            ("f", "Favorites"),
+            ("t", "2FA only"),
+            ("a", "Show all"),
+            ("q", "Back"),
+        ])
+        cmd = prompt("Action or entry #: ").strip()
+        if not cmd or cmd.lower() == "q":
+            return
+        elif cmd == "/":
+            search_term = prompt("Filter text (Enter to clear): ").strip()
+        elif cmd.lower() == "f":
+            filter_mode = "fav"
+        elif cmd.lower() == "t":
+            filter_mode = "totp"
+        elif cmd.lower() == "a":
+            filter_mode = "all"
+            search_term = ""
+        elif cmd.isdigit():
+            pos = int(cmd) - 1
+            if 0 <= pos < len(names):
+                chosen = names[pos]
+                print_entry_details(chosen, vault[chosen])
+                render_footer_shortcuts([("c", "Copy secret"), ("s", "Show"), ("e", "Edit"), ("Enter", "Back")])
+                act = prompt("Entry action [C/s/e/b]: ").strip().lower()
+                if act == "s":
+                    deliver_secret(chosen, vault[chosen], show=True)
+                    pause()
+                elif act == "e":
+                    edit_entry_dialog(vault, session, preselected=chosen)
+                    pause()
+                elif act in ("", "c"):
+                    deliver_secret(chosen, vault[chosen], show=False)
+                    pause()
 
 
 # ---------------------------------------------------------------------------
@@ -602,17 +715,23 @@ def add_api_key_dialog(vault: Dict[str, Any], session: Session) -> None:
 
 def get_secret_dialog(vault: Dict[str, Any], session: Session) -> None:
     render_breadcrumbs("Vault", "Get Secret")
-    query = prompt("Search entry name, username, or tag: ").strip()
-    matches, _ = find_matches(vault, query)
+    if not vault:
+        warn("Vault is empty. Add an entry first.")
+        return
+
+    query = prompt("Search entry name, username, or tag (Enter to browse all): ").strip()
+    if query:
+        matches, _ = find_matches(vault, query)
+    else:
+        matches = sorted(vault.keys(), key=lambda k: (not entry_is_favorite(vault[k]), k.lower()))
+
     if not matches:
         warn("No matching entries found.")
         return
 
-    chosen = matches[0] if len(matches) == 1 else None
+    chosen = matches[0] if len(matches) == 1 else interactive_select(matches, prompt_text="Select entry")
     if not chosen:
-        chosen = interactive_select(matches, prompt_text="Select matching entry")
-        if not chosen:
-            return
+        return
 
     entry = vault[chosen]
     print_entry_details(chosen, entry)
@@ -623,10 +742,11 @@ def get_secret_dialog(vault: Dict[str, Any], session: Session) -> None:
         ("o", "open url"),
         ("t", "totp"),
         ("q", "qr"),
+        ("i", "inspect"),
         ("e", "edit"),
         ("d", "delete"),
     ])
-    mode = prompt("Action [C/s/u/o/t/q/e/d]: ").strip().lower()
+    mode = prompt("Action [C/s/u/o/t/q/i/e/d]: ").strip().lower()
 
     if mode == "s":
         deliver_secret(chosen, entry, show=True)
@@ -649,6 +769,18 @@ def get_secret_dialog(vault: Dict[str, Any], session: Session) -> None:
         deliver_secret(chosen, entry, show_totp=True)
     elif mode == "q":
         deliver_secret(chosen, entry, show_qr=True)
+    elif mode == "i":
+        sec = entry_secret(entry)
+        ent, crack = calculate_entropy(sec)
+        _, age_days = check_entry_rotation_needed(entry)
+        lines = [
+            f"Type:            {entry_type(entry)}",
+            f"Length / Entropy: {len(sec)} chars / {ent:.1f} bits ({crack})",
+            f"Age:             {age_days if age_days > 0 else 'Unknown'} days",
+            f"TOTP 2FA:        {'Configured' if entry_totp(entry) else 'None'}",
+            f"Attachments:     {len(list_attachments(entry))}",
+        ]
+        render_panel(f"Security Inspection: {chosen}", lines)
     elif mode == "e":
         edit_entry_dialog(vault, session, preselected=chosen)
     elif mode == "d":
@@ -679,11 +811,25 @@ def edit_entry_dialog(
     if new_url:
         entry["url"] = new_url
 
+    known_tags = [t for v in vault.values() for t in v.get("tags", [])]
+    entry["tags"] = prompt_tags(known_tags, current=list(entry.get("tags", [])))
+
+    cur_notes = entry.get("notes", "")
+    new_notes = prompt(f"Notes [{cur_notes[:30]}{'...' if len(cur_notes) > 30 else ''}]: ").strip()
+    if new_notes:
+        entry["notes"] = new_notes
+
+    if confirm_action(f"Favorite entry? (currently {'Yes' if entry_is_favorite(entry) else 'No'})", default=entry_is_favorite(entry)):
+        entry["favorite"] = True
+    else:
+        entry["favorite"] = False
+
     if confirm_action("Change password / secret?", default=False):
         old_sec = entry_secret(entry)
         entry.setdefault("history", []).append({
-            "secret": old_sec,
-            "changed_at": date.today().isoformat(),
+            "password": old_sec,
+            "date": date.today().isoformat(),
+            "reason": "manual-edit",
         })
         new_sec = secret_prompt("Enter new secret (or press Enter to generate): ")
         if not new_sec:
@@ -726,21 +872,23 @@ def trash_dialog(vault: Dict[str, Any], session: Session) -> None:
         note("Trash is empty.")
         return
 
-    print("  Deleted Items:")
-    items = list(trash.keys())
-    for idx, item in enumerate(items, 1):
-        del_date = date.fromtimestamp(trash[item].get("deleted_at", 0)).isoformat()
-        print(f"    {HEAD}{idx:>2}{RST}  {item:<25} {MUTED}(deleted {del_date}){RST}")
+    rows: List[List[str]] = []
+    for idx, item in enumerate(trash, 1):
+        ent = item.get("entry", {})
+        etype = entry_type(ent) if isinstance(ent, dict) else "password"
+        del_date = item.get("deleted", "Unknown")
+        rows.append([str(idx), str(item.get("name", "")), etype, str(del_date)])
+    render_table(["#", "Name", "Type", "Deleted Date"], rows, title=f"Deleted Items ({len(trash)})")
 
-    sub = prompt("\n[R]estore entry, [E]mpty trash, or [B]ack? [r/e/B]: ").strip().lower()
+    sub = prompt("[R]estore entry, [E]mpty trash, or [B]ack? [r/e/B]: ").strip().lower()
     if sub == "r":
         sel = prompt("Select number to restore: ").strip()
         try:
-            item_to_restore = items[int(sel) - 1]
-            vault[item_to_restore] = trash.pop(item_to_restore)["entry"]
-            save_trash(session, trash)
-            save_vault(session, vault)
-            ok(f"Restored '{item_to_restore}' to vault.")
+            chosen_name = trash[int(sel) - 1]["name"]
+            if restore_from_trash(vault, session, name=chosen_name):
+                ok(f"Restored '{chosen_name}' to vault.")
+            else:
+                err(f"Could not restore '{chosen_name}'.")
         except Exception:
             err("Invalid selection.")
     elif sub == "e" and confirm_action("Permanently purge all deleted items?", default=False, danger=True):
@@ -851,10 +999,11 @@ def config_dialog(session: Session, vault: Optional[Dict[str, Any]] = None) -> O
 
     sub = prompt("Select setting to update (or Enter to cancel): ").strip()
     if sub == "1":
+        preview_themes()
         th = prompt(f"Choose theme ({'/'.join(THEME_NAMES)}/auto): ").strip().lower()
         save_config(theme=th)
         apply_theme(effective_theme(requested=th))
-        ok("Theme updated.")
+        ok(f"Theme updated to '{th}'.")
     elif sub == "2":
         to = prompt("Enter seconds for clipboard clearing: ").strip()
         if to.isdigit():
@@ -1343,6 +1492,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--expiring-soon", type=int, nargs="?", const=14, help="Show credentials expiring within N days")
     p_list.add_argument("--json", action="store_true", help="Output names in JSON array")
     p_list.add_argument("--compact", "-c", action="store_true", help="Display dense single-line listing")
+    p_list.add_argument("--table", "-t", action="store_true", help="Display formatted credential table")
 
     # search
     p_search = subparsers.add_parser("search", help="Search vault entries")
@@ -1460,7 +1610,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # config
     p_cfg = subparsers.add_parser("config", help="View or modify vault configuration")
-    p_cfg.add_argument("action", nargs="?", choices=["get", "set", "show"], help="Configuration action")
+    p_cfg.add_argument("action", nargs="?", choices=["get", "set", "show", "themes"], help="Configuration action")
     p_cfg.add_argument("key", nargs="?", default="", help="Configuration property key")
     p_cfg.add_argument("value", nargs="?", default="", help="Configuration property value")
     p_cfg.add_argument("--json", action="store_true", help="Output configuration as JSON")
@@ -1584,17 +1734,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if getattr(args, "json", False):
             sys.stdout.write(json.dumps(results, indent=2) + "\n")
         else:
-            sys.stdout.write("\n  Argon2id Hardware Performance Benchmark:\n")
-            sys.stdout.write("  " + "-" * 68 + "\n")
-            sys.stdout.write(f"  {'Configuration':<34} {'Memory':<10} {'Iterations':<12} {'Latency'}\n")
-            sys.stdout.write("  " + "-" * 68 + "\n")
-            for r in results:
-                cfg_str = str(r["name"])
-                mem_str = f"{int(r['memory_mb'])} MB"
-                iter_str = f"{int(r['time_cost'])} passes"
-                lat_str = f"{float(r['elapsed_ms']):.1f} ms"
-                sys.stdout.write(f"  {cfg_str:<34} {mem_str:<10} {iter_str:<12} {lat_str}\n")
-            sys.stdout.write("  " + "-" * 68 + "\n\n")
+            rows = [
+                [
+                    str(r["name"]),
+                    f"{int(r['memory_mb'])} MB",
+                    f"{int(r['time_cost'])} passes",
+                    f"{float(r['elapsed_ms']):.1f} ms",
+                ]
+                for r in results
+            ]
+            render_table(
+                ["Configuration", "Memory", "Iterations", "Latency"],
+                rows,
+                title="Argon2id Hardware Performance Benchmark",
+            )
         return 0
 
     if args.command == "gen":
@@ -1645,18 +1798,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             except (KeyError, ValueError) as e:
                 err(f"Configuration error: {e}")
                 return 1
+        elif action == "themes":
+            preview_themes()
+            return 0
         else:
             cfg = load_config()
             if getattr(args, "json", False):
                 sys.stdout.write(json.dumps(cfg, indent=2) + "\n")
                 return 0
-            sys.stdout.write("\n  Vault Configuration Settings:\n")
-            sys.stdout.write("  " + "-" * 55 + "\n")
-            sys.stdout.write(f"  {'Setting Key':<28} {'Current Value'}\n")
-            sys.stdout.write("  " + "-" * 55 + "\n")
-            for k in sorted(cfg.keys()):
-                sys.stdout.write(f"  {k:<28} {cfg[k]}\n")
-            sys.stdout.write("  " + "-" * 55 + "\n\n")
+            cfg_rows = [[str(k), str(cfg[k])] for k in sorted(cfg.keys())]
+            render_table(["Setting Key", "Current Value"], cfg_rows, title="Vault Configuration Settings")
             return 0
 
     if args.command == "setup":
@@ -1856,22 +2007,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 attachments = list_attachments(entry)
                 hist = entry.get("history", [])
 
-                sys.stdout.write(f"\n  Credential Inspection: {chosen}\n")
-                sys.stdout.write("  " + "-" * 50 + "\n")
-                sys.stdout.write(f"    Type:             {entry_type(entry)}\n")
-                sys.stdout.write(f"    Username:         {entry.get('username', '') or '—'}\n")
-                sys.stdout.write(f"    URL:              {entry.get('url', '') or '—'}\n")
-                sys.stdout.write(f"    Secret length:    {len(sec)} characters\n")
-                sys.stdout.write(f"    Shannon entropy:  {ent:.1f} bits\n")
-                sys.stdout.write(f"    Crack time:       {crack}\n")
-                sys.stdout.write(f"    Credential age:   {age_days if age_days > 0 else 'Unknown'} days\n")
                 exp_desc = f"{exp_str} ({exp_days} days remaining)" if exp_days is not None else "None"
-                sys.stdout.write(f"    Expiration:       {exp_desc}\n")
-                sys.stdout.write(f"    2FA / TOTP:       {'Configured' if totp_present else 'None'}\n")
-                sys.stdout.write(f"    Custom fields:    {len(customs)}\n")
-                sys.stdout.write(f"    Attachments:      {len(attachments)}\n")
-                sys.stdout.write(f"    History entries:  {len(hist) if isinstance(hist, list) else 0}\n")
-                sys.stdout.write("  " + "-" * 50 + "\n\n")
+                grade, g_col = check_password_strength(sec)
+                inspect_lines = [
+                    f"Type:             {entry_type(entry)}",
+                    f"Username:         {entry.get('username', '') or '—'}",
+                    f"URL:              {entry.get('url', '') or '—'}",
+                    f"Strength:         {g_col}{grade}{RST}",
+                    f"Secret length:    {len(sec)} characters",
+                    f"Shannon entropy:  {ent:.1f} bits",
+                    f"Crack time:       {crack}",
+                    f"Credential age:   {age_days if age_days > 0 else 'Unknown'} days",
+                    f"Expiration:       {exp_desc}",
+                    f"2FA / TOTP:       {'Configured' if totp_present else 'None'}",
+                    f"Custom fields:    {len(customs)}",
+                    f"Attachments:      {len(attachments)}",
+                    f"History entries:  {len(hist) if isinstance(hist, list) else 0}",
+                ]
+                render_panel(f"Credential Inspection: {chosen}", inspect_lines)
                 return 0
 
             if getattr(args, "check_age", False):
@@ -1991,13 +2144,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not attachments:
                     note(f"No attachments stored on '{chosen}'.")
                     return 0
-                sys.stdout.write(f"\n  Attachments for {chosen}:\n")
-                sys.stdout.write("  " + "-" * 55 + "\n")
-                sys.stdout.write(f"  {'Filename':<30} {'Size':<12} {'Created'}\n")
-                sys.stdout.write("  " + "-" * 55 + "\n")
-                for a in attachments:
-                    sys.stdout.write(f"  {a['filename']:<30} {a['size']:<12} {a['created']}\n")
-                sys.stdout.write("  " + "-" * 55 + "\n\n")
+                att_rows = [[str(a["filename"]), f"{a['size']} B", str(a["created"])] for a in attachments]
+                render_table(["Filename", "Size", "Created"], att_rows, title=f"Attachments for {chosen}")
                 return 0
 
             elif action == "remove":
@@ -2040,21 +2188,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(json.dumps(hist, indent=2) + "\n")
                 return 0
 
-            sys.stdout.write(f"\n  Password History for {chosen}:\n")
-            sys.stdout.write("  " + "-" * 55 + "\n")
-            sys.stdout.write(f"  {'Index':<8} {'Date':<15} {'Length':<10} {'Reason'}\n")
-            sys.stdout.write("  " + "-" * 55 + "\n")
+            hist_rows: List[List[str]] = []
             for idx, h in enumerate(hist):
                 if isinstance(h, dict):
                     p_len = len(h.get("password", ""))
-                    h_date = h.get("date", "Unknown")
-                    h_reason = h.get("reason", "manual-change")
+                    h_date = str(h.get("date", "Unknown"))
+                    h_reason = str(h.get("reason", "manual-change"))
                 else:
                     p_len = len(str(h))
                     h_date = "Unknown"
                     h_reason = "legacy"
-                sys.stdout.write(f"  [{idx:<6}] {h_date:<15} {p_len:<10} {h_reason}\n")
-            sys.stdout.write("  " + "-" * 55 + "\n\n")
+                hist_rows.append([f"[{idx}]", h_date, f"{p_len} chars", h_reason])
+            render_table(["Index", "Date", "Length", "Reason"], hist_rows, title=f"Password History for {chosen}")
             return 0
 
         elif args.command == "search":
@@ -2128,6 +2273,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             names = sorted(entries.keys())
             if args.json:
                 sys.stdout.write(json.dumps(names, indent=2) + "\n")
+            elif getattr(args, "table", False):
+                if not names:
+                    note("No matching entries found.")
+                else:
+                    t_rows: List[List[str]] = []
+                    for n in names:
+                        e = entries[n]
+                        sec = entry_secret(e)
+                        grade, g_col = check_password_strength(sec)
+                        fav_mark = f"{WARN}*{RST} " if entry_is_favorite(e) else ""
+                        totp_col = render_badge("2FA", "ok") if entry_totp(e) else "-"
+                        tags_col = ", ".join(entry_tags(e)) or "-"
+                        t_rows.append([
+                            f"{fav_mark}{n}",
+                            e.get("username", "") or "-",
+                            entry_type(e),
+                            totp_col,
+                            tags_col,
+                            f"{g_col}{grade}{RST}",
+                        ])
+                    render_table(["Name", "Username", "Type", "2FA", "Tags", "Strength"], t_rows, title=f"Vault Entries ({len(names)})")
             elif getattr(args, "compact", False):
                 for n in names:
                     e = entries[n]
@@ -2231,16 +2397,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not all_results:
                     note(f"No backup or snapshot files found in {target_dir}.")
                     return 0
-                sys.stdout.write(f"\n  Backup and Snapshot Integrity Audit ({target_dir}):\n")
-                sys.stdout.write("  " + "-" * 75 + "\n")
-                sys.stdout.write(f"  {'Filename':<32} {'Size':<10} {'Header':<8} {'Decrypted':<10} {'Entries'}\n")
-                sys.stdout.write("  " + "-" * 75 + "\n")
+                bak_rows: List[List[str]] = []
                 for r in all_results:
-                    h_status = "Valid" if r["valid_header"] else "Invalid"
-                    d_status = "Pass" if r["decryptable"] else ("Fail" if r["decryptable"] is False else "N/A")
-                    cnt = str(r["entries_count"]) if r["decryptable"] else "—"
-                    sys.stdout.write(f"  {r['filename']:<32} {r['size']:<10} {h_status:<8} {d_status:<10} {cnt}\n")
-                sys.stdout.write("  " + "-" * 75 + "\n\n")
+                    h_status = render_badge("Valid", "ok") if r["valid_header"] else render_badge("Invalid", "err")
+                    d_status = (
+                        render_badge("Pass", "ok")
+                        if r["decryptable"]
+                        else (render_badge("Fail", "err") if r["decryptable"] is False else "N/A")
+                    )
+                    cnt = str(r["entries_count"]) if r["decryptable"] else "-"
+                    bak_rows.append([str(r["filename"]), f"{r['size']} B", h_status, d_status, cnt])
+                render_table(["Filename", "Size", "Header", "Decrypted", "Entries"], bak_rows, title=f"Backup and Snapshot Integrity Audit ({target_dir})")
                 return 0
             elif getattr(args, "verify", None):
                 ok_flag, msg, cnt = verify_backup(args.verify, master_pwd)

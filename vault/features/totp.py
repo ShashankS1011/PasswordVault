@@ -59,7 +59,10 @@ def display_totp_live(secret: str, label: str = "") -> None:
             formatted = f"{code[:3]} {code[3:]}" if len(code) == 6 else code
 
             if sys.stdout.isatty():
-                sys.stdout.write(f"\r   Code: \033[1;96m{formatted}\033[0m   [{bar}] {remaining:2d}s remaining ")
+                rem_color = "\033[1;91m" if remaining <= 5 else ("\033[1;93m" if remaining <= 10 else "\033[1;92m")
+                sys.stdout.write(
+                    f"\r   Code: \033[1;96m{formatted}\033[0m   {rem_color}[{bar}] {remaining:2d}s remaining\033[0m "
+                )
                 sys.stdout.flush()
             else:
                 print(f"Code: {formatted} ({remaining}s remaining)")

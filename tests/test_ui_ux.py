@@ -231,3 +231,108 @@ def test_cmd_open(monkeypatch):
     }))
     assert v.cmd_open(["GitHub"]) == 0
     mock_open.assert_called_with("https://github.com")
+
+
+def test_ansi_width_and_truncation_helpers():
+    from vault.ui import pad_visible, strip_ansi, truncate_visible, visible_len
+
+    colored = "\033[36mHelloWorld\033[0m"
+    assert strip_ansi(colored) == "HelloWorld"
+    assert visible_len(colored) == 10
+    padded = pad_visible(colored, 14)
+    assert visible_len(padded) == 14
+    trunc = truncate_visible(colored, 7)
+    assert visible_len(trunc) == 7
+    assert strip_ansi(trunc).endswith("...")
+
+
+def test_render_table_panel_badge_and_themes(capsys):
+    from vault.ui import preview_themes, render_badge, render_panel, render_table
+
+    badge = render_badge("ACTIVE", "ok")
+    assert "[ACTIVE]" in badge
+
+    render_panel("Panel Title", ["First line", "Second line with details"])
+    panel_out = capsys.readouterr().out
+    assert "Panel Title" in panel_out
+    assert "First line" in panel_out
+
+    render_table(["Name", "Status"], [["GitHub", "[OK]"], ["AWS", "[WARN]"]], title="Entries")
+    tbl_out = capsys.readouterr().out
+    assert "Entries" in tbl_out
+    assert "GitHub" in tbl_out
+    assert "AWS" in tbl_out
+
+    preview_themes()
+    theme_out = capsys.readouterr().out
+    assert "Built-In Terminal Themes" in theme_out
+    assert "dracula" in theme_out
+    assert "nord" in theme_out
+
+
+def test_credential_card_alignment_with_long_values(capsys):
+    long_url = "https://auth.very-long-enterprise-domain.example.com/oauth2/authorize?client_id=1234567890"
+    entry = {
+        "type": "password",
+        "username": "user@company.com",
+        "password": "VeryStrongPassword123!@#",
+        "url": long_url,
+        "favorite": True,
+        "tags": ["work", "sso", "prod"],
+        "custom_fields": {"Environment": "production-us-east-1"},
+    }
+    render_credential_card("LongEnterpriseEntryWithVeryLongServiceNameForTesting", entry, show_secret=False)
+    out_lines = [line for line in capsys.readouterr().out.splitlines() if "│" in line]
+    assert len(out_lines) >= 4
+    from vault.ui import visible_len
+    widths = {visible_len(line) for line in out_lines}
+    assert len(widths) == 1  # Every row in the card must have identical aligned width
+
+
+def test_cli_list_table_and_config_themes(tmp_path, monkeypatch, capsys):
+    from vault.cli import main
+    from vault.crypto import new_session, save_vault
+
+    monkeypatch.setenv("PASSWORDVAULT_DIR", str(tmp_path))
+    monkeypatch.setenv("PV_PWD", "StrongMasterPass123!")
+    sess = new_session("StrongMasterPass123!")
+    save_vault(sess, {
+        "GitHub": {
+            "type": "password",
+            "username": "octocat",
+            "password": "StrongPassword!123",
+            "tags": ["dev"],
+            "favorite": True,
+        }
+    })
+
+    assert main(["--password-env", "PV_PWD", "list", "--table"]) == 0
+    tbl_out = capsys.readouterr().out
+    assert "GitHub" in tbl_out
+    assert "octocat" in tbl_out
+
+    assert main(["config", "themes"]) == 0
+    th_out = capsys.readouterr().out
+    assert "dracula" in th_out
+    assert "solarized-dark" in th_out
+
+
+def test_trash_dialog_handles_list_structure(tmp_path, monkeypatch, capsys):
+    from vault.cli import trash_dialog
+    from vault.crypto import new_session, save_vault
+    from vault.storage import trash_add
+
+    monkeypatch.setenv("PASSWORDVAULT_DIR", str(tmp_path))
+    sess = new_session("TrashTestPass123!")
+    vault_data = {}
+    save_vault(sess, vault_data)
+    trash_add(sess, "OldService", {"type": "password", "password": "DeletedPwd1!"})
+
+    inputs = iter(["r", "1"])
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    trash_dialog(vault_data, sess)
+    out = capsys.readouterr().out
+    assert "OldService" in out
+    assert "Restored 'OldService'" in out
+    assert "OldService" in vault_data
+

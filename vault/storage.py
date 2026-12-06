@@ -15,16 +15,20 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from vault.constants import (
-    APP_DIR,
-    ATTEMPTS_FILE,
-    CONFIG_FILE,
+    APP_DIR,  # noqa: F401
+    ATTEMPTS_FILE,  # noqa: F401
+    CONFIG_FILE,  # noqa: F401
     DEFAULT_BACKUP_RETENTION,
-    NAMES_FILE,
-    SNAPSHOTS_DIR,
+    NAMES_FILE,  # noqa: F401
+    QUICK_UNLOCK_FILE,  # noqa: F401
+    RECOVERY_FILE,  # noqa: F401
+    SALT_FILE,  # noqa: F401
+    SNAPSHOTS_DIR,  # noqa: F401
     TRASH_DAYS,
-    TRASH_FILE,
+    TRASH_FILE,  # noqa: F401
     TRASH_MAGIC,
-    VAULT_FILE,
+    VAULT_FILE,  # noqa: F401
+    resolve_vault_path,
 )
 
 
@@ -32,9 +36,11 @@ from vault.constants import (
 # Cross-Platform File Locking (Improvement #18)
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
-def file_lock(lock_path: Path = VAULT_FILE, timeout: float = 5.0) -> Iterator[None]:
+def file_lock(lock_path: Optional[Path] = None, timeout: float = 5.0) -> Iterator[None]:
     """Advisory multi-process lock to prevent concurrent write corruption."""
-    lock_file = lock_path.with_suffix(lock_path.suffix + ".lock")
+    resolved = lock_path if lock_path is not None else _vault_path()
+    lock_file = resolved.with_suffix(resolved.suffix + ".lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
     start = time.time()
     f = open(lock_file, "a+", encoding="utf-8")
     acquired = False
@@ -129,7 +135,7 @@ def take_snapshot(
     if not file_path.exists():
         return None
     try:
-        target_dir = snapshots_dir or SNAPSHOTS_DIR
+        target_dir = snapshots_dir or _snapshots_path()
         target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         snap_path = target_dir / f"{file_path.stem}_{timestamp}.snap"
@@ -166,15 +172,16 @@ def _get_machine_secret() -> bytes:
         except Exception:
             pass
     if not guid:
-        guid = f"{os.environ.get('COMPUTERNAME', '')}-{os.environ.get('USERNAME', '')}-{APP_DIR}"
+        guid = f"{os.environ.get('COMPUTERNAME', '')}-{os.environ.get('USERNAME', '')}-{_app_dir_path()}"
     return hashlib.sha256(guid.encode("utf-8")).digest()
 
 
 def _read_attempts() -> Dict[str, Any]:
     try:
-        if not ATTEMPTS_FILE.exists():
+        att_path = _attempts_path()
+        if not att_path.exists():
             return {"count": 0, "last": 0}
-        content = json.loads(ATTEMPTS_FILE.read_text(encoding="utf-8"))
+        content = json.loads(att_path.read_text(encoding="utf-8"))
         count = int(content.get("count", 0))
         last = float(content.get("last", 0))
         sig = str(content.get("sig", ""))
@@ -217,37 +224,59 @@ def record_failure() -> int:
         hashlib.sha256,
     ).hexdigest()
     data = {"count": count, "last": last, "sig": sig}
-    secure_write(ATTEMPTS_FILE, json.dumps(data).encode("utf-8"))
+    secure_write(_attempts_path(), json.dumps(data).encode("utf-8"))
     return count
 
 
 def clear_failures() -> None:
     """Clear failed attempts upon successful authentication."""
     try:
-        ATTEMPTS_FILE.unlink(missing_ok=True)
+        _attempts_path().unlink(missing_ok=True)
     except Exception:
         pass
 
 
 # ---------------------------------------------------------------------------
-# Dynamic Paths for Monkeypatching Compatibility
+# Dynamic Paths for Monkeypatching and PASSWORDVAULT_DIR Compatibility
 # ---------------------------------------------------------------------------
+def _app_dir_path() -> Path:
+    return resolve_vault_path("APP_DIR")
+
+
 def _config_path() -> Path:
-    import sys
-    v = sys.modules.get("vault")
-    return getattr(v, "CONFIG_FILE", CONFIG_FILE)
+    return resolve_vault_path("CONFIG_FILE", "config.json")
 
 
 def _trash_path() -> Path:
-    import sys
-    v = sys.modules.get("vault")
-    return getattr(v, "TRASH_FILE", TRASH_FILE)
+    return resolve_vault_path("TRASH_FILE", "trash.enc")
 
 
 def _vault_path() -> Path:
-    import sys
-    v = sys.modules.get("vault")
-    return getattr(v, "VAULT_FILE", VAULT_FILE)
+    return resolve_vault_path("VAULT_FILE", "vault.enc")
+
+
+def _attempts_path() -> Path:
+    return resolve_vault_path("ATTEMPTS_FILE", "attempts.json")
+
+
+def _names_path() -> Path:
+    return resolve_vault_path("NAMES_FILE", "names.txt")
+
+
+def _snapshots_path() -> Path:
+    return resolve_vault_path("SNAPSHOTS_DIR", "snapshots")
+
+
+def _quick_unlock_path() -> Path:
+    return resolve_vault_path("QUICK_UNLOCK_FILE", "quick_unlock.dat")
+
+
+def _recovery_path() -> Path:
+    return resolve_vault_path("RECOVERY_FILE", "recovery.enc")
+
+
+def _salt_path() -> Path:
+    return resolve_vault_path("SALT_FILE", "salt.key")
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +308,7 @@ def sync_names_index(vault_data: Dict[str, Any]) -> None:
         return
     try:
         lines = sorted(vault_data.keys(), key=str.lower)
-        secure_write(NAMES_FILE, ("\n".join(lines) + "\n").encode("utf-8"))
+        secure_write(_names_path(), ("\n".join(lines) + "\n").encode("utf-8"))
     except Exception:
         pass
 
@@ -441,7 +470,7 @@ def prune_backups(
 
 def list_snapshots(snapshots_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     """List available rolling snapshot backups sorted chronologically."""
-    target_dir = snapshots_dir or SNAPSHOTS_DIR
+    target_dir = snapshots_dir or _snapshots_path()
     if not target_dir.is_dir():
         return []
     snaps = sorted(target_dir.glob("*.snap"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -591,5 +620,85 @@ def verify_all_backups(
         results.append(file_info)
 
     return results
+
+
+def reset_vault_account(
+    archive: bool = True,
+    shred: bool = False,
+    keep_config: bool = False,
+) -> Dict[str, Any]:
+    """Reset the local vault account state cleanly, optionally archiving existing encrypted containers.
+
+    Returns a summary dict containing ``archive_dir``, ``archived_files``, and ``removed_files``.
+    """
+    app_dir = _app_dir_path()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    archive_dir: Optional[Path] = None
+    archived_files: List[str] = []
+    removed_files: List[str] = []
+
+    vault_file = _vault_path()
+    candidates_archive = [
+        vault_file,
+        _trash_path(),
+        _recovery_path(),
+        _salt_path(),
+        app_dir / "vault.enc.v1.bak",
+        app_dir / "salt.key.v1.bak",
+        app_dir / "vault.enc.pre-v3.bak",
+        app_dir / "emergency_kit.html",
+    ]
+
+    # Clear lock/state/cache files directly (never archived as sensitive auth/state)
+    state_files = [
+        _attempts_path(),
+        _quick_unlock_path(),
+        _names_path(),
+        vault_file.with_suffix(vault_file.suffix + ".lock"),
+    ]
+    if not keep_config:
+        state_files.append(_config_path())
+
+    for sf in state_files:
+        if sf.exists() and sf.is_file():
+            if shred:
+                shred_file(sf)
+            else:
+                sf.unlink(missing_ok=True)
+            removed_files.append(sf.name)
+
+    existing_encrypted = [p for p in candidates_archive if p.exists() and p.is_file()]
+    snap_dir = _snapshots_path()
+    existing_snaps = list(snap_dir.glob("*.snap")) if snap_dir.is_dir() else []
+
+    if archive and (existing_encrypted or existing_snaps):
+        archive_dir = app_dir / "archives" / f"reset_{timestamp}"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        for p in existing_encrypted:
+            dest = archive_dir / p.name
+            shutil.move(str(p), str(dest))
+            archived_files.append(p.name)
+        if existing_snaps:
+            snap_arch = archive_dir / "snapshots"
+            snap_arch.mkdir(parents=True, exist_ok=True)
+            for sp in existing_snaps:
+                shutil.move(str(sp), str(snap_arch / sp.name))
+                archived_files.append(f"snapshots/{sp.name}")
+    else:
+        for p in existing_encrypted + existing_snaps:
+            if p.exists() and p.is_file():
+                if shred:
+                    shred_file(p)
+                else:
+                    p.unlink(missing_ok=True)
+                removed_files.append(p.name)
+
+    return {
+        "app_dir": str(app_dir),
+        "archive_dir": str(archive_dir) if archive_dir else None,
+        "archived_files": archived_files,
+        "removed_files": removed_files,
+    }
+
 
 

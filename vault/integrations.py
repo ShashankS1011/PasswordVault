@@ -14,7 +14,7 @@ POWERSHELL_COMPLETION = r"""
 Register-ArgumentCompleter -Native -CommandName vault -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $namesPath = Join-Path $HOME ".local_password_vault\names.txt"
-    $subcommands = @("get","list","gen","edit","delete","restore","run","import","export","backup","doctor","config","totp","pwned","emergency-kit","fav","attach","completion","help")
+    $subcommands = @("get","list","gen","put","set-field","attach","history","edit","delete","restore","run","import","export","backup","doctor","config","totp","pwned","emergency-kit","recovery-key","recover","passwd","reset","setup","fav","completion","help")
 
     $elements = $commandAst.ToString().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
     if ($elements.Count -le 2) {
@@ -35,7 +35,7 @@ _vault_completions() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="get list gen edit delete restore run import export backup doctor config totp pwned emergency-kit fav attach completion help"
+    local commands="get list gen put set-field attach history edit delete restore run import export backup doctor config totp pwned emergency-kit recovery-key recover passwd reset setup fav completion help"
     local names_file="$HOME/.local_password_vault/names.txt"
 
     if [[ $cword -eq 1 ]]; then
@@ -65,6 +65,11 @@ _vault() {
         'totp:Generate two-factor TOTP codes'
         'pwned:Check passwords against data breaches'
         'emergency-kit:Generate emergency recovery sheet'
+        'recovery-key:Setup, check, or verify recovery key'
+        'recover:Recover vault and reset lost master password'
+        'passwd:Change master password'
+        'reset:Reset local vault account'
+        'setup:Initialize a new vault'
         'run:Inject secrets into command'
         'backup:Create encrypted backup'
         'doctor:Diagnostics and health checks'
@@ -74,7 +79,7 @@ _vault() {
 """
 
 FISH_COMPLETION = r"""
-complete -c vault -n "__fish_use_subcommand" -a "get list gen edit delete restore totp pwned emergency-kit run backup doctor config"
+complete -c vault -n "__fish_use_subcommand" -a "get list gen put set-field attach history edit delete restore totp pwned emergency-kit recovery-key recover passwd reset setup run backup doctor config"
 complete -c vault -n "__fish_seen_subcommand_from get edit delete totp" -a "(cat ~/.local_password_vault/names.txt 2>/dev/null)"
 """
 

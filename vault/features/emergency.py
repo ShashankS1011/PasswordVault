@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from vault.constants import APP_DIR, VERSION
+from vault.constants import APP_DIR, VERSION, resolve_vault_path
 
 
-def generate_emergency_kit(session: Any, owner_name: str = "User") -> Path:
-    """Generate a printable HTML and Markdown emergency recovery sheet."""
+def generate_emergency_kit(
+    session: Any,
+    owner_name: str = "User",
+    recovery_key: Optional[str] = None,
+) -> Path:
+    """Generate a printable HTML emergency recovery sheet."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     salt_hex = session.salt.hex() if hasattr(session, "salt") else "N/A"
     kdf_info = (
@@ -18,8 +22,14 @@ def generate_emergency_kit(session: Any, owner_name: str = "User") -> Path:
         if getattr(session, "kdf_type", "") == "argon2"
         else f"Scrypt (N=2^{getattr(session, 'n_log2', 17)}, r={getattr(session, 'r', 8)}, p={getattr(session, 'p', 1)})"
     )
+    app_dir = APP_DIR if APP_DIR != Path.home() / ".local_password_vault" else resolve_vault_path("APP_DIR")
+    out_file = app_dir / "emergency_kit.html"
 
-    out_file = APP_DIR / "emergency_kit.html"
+    if recovery_key:
+        rec_block = f'<div class="val">{recovery_key}</div>'
+    else:
+        rec_block = '<div class="write-box"></div>'
+
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -59,6 +69,11 @@ def generate_emergency_kit(session: Any, owner_name: str = "User") -> Path:
   </div>
 
   <div class="field">
+    <div class="label">Master Password Recovery Key</div>
+    {rec_block}
+  </div>
+
+  <div class="field">
     <div class="label">Primary Master Passphrase (handwritten copy)</div>
     <div class="write-box"></div>
   </div>
@@ -66,10 +81,12 @@ def generate_emergency_kit(session: Any, owner_name: str = "User") -> Path:
   <div class="field">
     <div class="label">Recovery Instructions</div>
     <p style="font-size: 13px; color: #444; line-height: 1.5;">
-      To restore this vault on a new computer:
-      <br>1. Install Python 3.10+ and Password Vault (`pip install secure-password-vault`).
-      <br>2. Copy your encrypted backup or <code>vault.enc</code> to <code>~/.local_password_vault/</code>.
-      <br>3. Run <code>vault restore &lt;backup_file&gt;</code> and enter your Master Passphrase.
+      If you forget your Master Password on this device (with <code>recovery.enc</code> configured):
+      <br>Run <code>vault recover</code> and enter your Master Password Recovery Key above to set a new Master Password without losing any credentials.
+      <br><br>To restore from a full backup on a new computer:
+      <br>1. Install Python 3.10+ and Password Vault dependencies.
+      <br>2. Copy <code>vault.enc</code> (and <code>recovery.enc</code> if available) to <code>~/.local_password_vault/</code>.
+      <br>3. Run <code>vault</code> and unlock with your Master Passphrase, or run <code>vault recover</code>.
     </p>
   </div>
 </div>

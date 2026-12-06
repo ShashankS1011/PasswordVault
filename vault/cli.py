@@ -18,27 +18,34 @@ from vault.clipboard import (
     copy_with_autoclear,
 )
 from vault.constants import (
-    APP_DIR,
+    APP_DIR,  # noqa: F401
     DEFAULT_AUTO_LOCK_SECONDS,
     DEFAULT_CLIPBOARD_TIMEOUT,
     DEFAULT_SHOW_SECONDS,
     MAX_LOGIN_ATTEMPTS,
     ROTATE_AFTER_DAYS,
     TRASH_DAYS,
-    VAULT_FILE,
+    VAULT_FILE,  # noqa: F401
     VAULT_SCHEMA_VERSION,
     VERSION,
 )
 from vault.crypto import (
     Session,
     benchmark_argon2,
-    decrypt_container,
+    change_master_password,
+    create_recovery_envelope,
+    decrypt_container_with_session,
+    get_recovery_status,
     is_dpapi_available,
     migrate_to_argon2,
+    new_session,
     open_vault_file,
+    recover_vault_with_key,
     save_quick_unlock,
     save_vault,
     try_quick_unlock,
+    validate_master_password_strength,
+    verify_recovery_key,
 )
 from vault.exporters import (
     export_csv,
@@ -100,6 +107,8 @@ from vault.models import (
     validate_vault_schema_detailed,
 )
 from vault.storage import (
+    _app_dir_path,
+    _vault_path,
     check_lockout,
     clear_failures,
     empty_trash,
@@ -110,6 +119,7 @@ from vault.storage import (
     load_trash,
     prune_backups,
     record_failure,
+    reset_vault_account,
     restore_from_trash,
     restore_snapshot,
     save_config,
@@ -217,18 +227,83 @@ def get_master_password(args: Optional[argparse.Namespace] = None) -> Optional[s
     return None
 
 
+def initialize_new_vault(
+    owner_name: Optional[str] = None,
+    master_password: Optional[str] = None,
+) -> Tuple[Optional[Session], Optional[Dict[str, Any]]]:
+    """Run interactive first-time vault setup with Master Password and Recovery Key creation."""
+    print_header("Initial Vault Setup")
+    cfg = load_config()
+    name = owner_name or cfg.get("name")
+    if not name:
+        name = prompt("Welcome! What should I call you? ").strip() or "Friend"
+        save_config(name=name)
+
+    pwd = master_password
+    while not pwd:
+        candidate = secret_prompt("Create a strong Master Password (min 10 chars): ")
+        if not candidate:
+            warn("Setup cancelled.")
+            return None, None
+        valid, msg, _ = validate_master_password_strength(candidate)
+        if not valid:
+            warn(msg)
+            if not confirm("Use this password anyway?", default=False):
+                continue
+        confirm_pwd = secret_prompt("Confirm Master Password: ")
+        if candidate != confirm_pwd:
+            err("Passwords do not match. Please try again.")
+            continue
+        pwd = candidate
+
+    with Spinner("Initializing encrypted vault"):
+        session = new_session(pwd)
+        empty_vault: Dict[str, Any] = {}
+        save_vault(session, empty_vault)
+        clear_failures()
+
+    ok(f"Vault initialized at {_vault_path()}")
+
+    rec_key, rec_path = create_recovery_envelope(session)
+    print(f"\n  {WARN}{BOLD}IMPORTANT - SAVE YOUR MASTER PASSWORD RECOVERY KEY:{RST}")
+    print("  " + G_H * 60)
+    print(f"  Recovery Key: {BOLD}{ACCENT}{rec_key}{RST}")
+    print("  " + G_H * 60)
+    note(f"Recovery envelope stored securely at: {rec_path}")
+    note("If you ever forget your Master Password, run 'vault recover' with this key.")
+
+    if confirm_action("Generate printable HTML Emergency Kit with this Recovery Key?", default=True):
+        kit_path = generate_emergency_kit(session, name, recovery_key=rec_key)
+        ok(f"Emergency Kit generated at: {kit_path}")
+
+    return session, empty_vault
+
+
+def _print_recovery_hint() -> None:
+    rec_status = get_recovery_status()
+    if rec_status.get("configured"):
+        note("Forgot your master password? Run 'vault recover' with your Recovery Key, or 'vault reset' to start a new vault.")
+    else:
+        note("Forgot your master password? Run 'vault reset' to clear this local vault and create a new account.")
+
+
 def unlock_vault(
     master_password: Optional[str] = None,
     allow_pin: bool = True,
+    initialize_if_missing: bool = False,
 ) -> Tuple[Optional[Session], Optional[Dict[str, Any]]]:
     """Unlock the vault with lockout protection and optional PIN quick unlock."""
+    vault_file = _vault_path()
     is_locked, remaining = check_lockout()
     if is_locked:
         err(f"Too many failed unlock attempts. Please wait {remaining} seconds.")
+        _print_recovery_hint()
         return None, None
 
-    if not VAULT_FILE.exists():
-        err("No vault file found. Starting initial setup.")
+    if not vault_file.exists():
+        if initialize_if_missing:
+            return initialize_new_vault(master_password=master_password)
+        err("No vault file found. Run 'vault' or 'vault setup' to initialize a new vault.")
         return None, None
 
     # Try quick unlock via Windows DPAPI & PIN if available
@@ -238,7 +313,7 @@ def unlock_vault(
             sess = try_quick_unlock(pin)
             if sess:
                 try:
-                    _, vault = decrypt_container(VAULT_FILE.read_bytes(), "")
+                    vault = decrypt_container_with_session(vault_file.read_bytes(), sess)
                     ok("Quick Unlock successful.")
                     return sess, vault
                 except Exception:
@@ -267,6 +342,7 @@ def unlock_vault(
                 time.sleep(attempt)
 
     err("Authentication failed. Closing vault.")
+    _print_recovery_hint()
     return None, None
 
 
@@ -337,18 +413,15 @@ def run_vault_app() -> int:
     clear_screen()
     cfg = load_config()
     user_name = cfg.get("name")
-    if not user_name:
-        print_banner()
-        user_name = prompt("Welcome! What should I call you? ").strip() or "Friend"
-        save_config(name=user_name)
-
     print_banner()
-    note(f"Welcome back, {user_name}.\n")
+    if _vault_path().exists() and user_name:
+        note(f"Welcome back, {user_name}.\n")
 
     with file_lock():
-        session, vault = unlock_vault()
+        session, vault = unlock_vault(initialize_if_missing=True)
         if session is None or vault is None:
             return 1
+        user_name = load_config().get("name") or user_name or "Friend"
 
         lock = AutoLock(AUTO_LOCK_SECONDS)
 
@@ -405,7 +478,9 @@ def run_vault_app() -> int:
                     backup_export_dialog(vault, session)
                     pause()
                 elif choice == "11":
-                    config_dialog(session)
+                    updated_sess = config_dialog(session, vault)
+                    if updated_sess is not None:
+                        session = updated_sess
                     pause()
                 elif choice == "0":
                     clear_screen()
@@ -718,10 +793,13 @@ def totp_generator_dialog(vault: Dict[str, Any]) -> None:
 
 def backup_export_dialog(vault: Dict[str, Any], session: Session) -> None:
     print_header("Backup, Export & Emergency Kit")
+    rec_status = get_recovery_status()
+    rec_label = "Configured" if rec_status.get("configured") else "Not Configured"
     print(f"    {HEAD}1{RST}  Create Encrypted Backup")
     print(f"    {HEAD}2{RST}  Export .env Configuration")
     print(f"    {HEAD}3{RST}  Generate Printable Emergency Recovery Kit")
-    sub = prompt("Select option [1-3]: ").strip()
+    print(f"    {HEAD}4{RST}  Setup / Rotate Master Password Recovery Key ({rec_label})")
+    sub = prompt("Select option [1-4]: ").strip()
     if sub == "1":
         out = export_vault(session, vault)
         ok(f"Encrypted backup saved to: {out}")
@@ -732,6 +810,14 @@ def backup_export_dialog(vault: Dict[str, Any], session: Session) -> None:
     elif sub == "3":
         kit_path = generate_emergency_kit(session, load_config().get("name", "User"))
         ok(f"Emergency Kit generated at: {kit_path}")
+    elif sub == "4":
+        rec_key, rec_path = create_recovery_envelope(session)
+        print(f"\n  {WARN}{BOLD}SAVE YOUR NEW MASTER PASSWORD RECOVERY KEY:{RST}")
+        print(f"  Recovery Key: {BOLD}{ACCENT}{rec_key}{RST}\n")
+        ok(f"Recovery envelope written to: {rec_path}")
+        if confirm_action("Update Emergency Recovery Kit HTML with this key?", default=True):
+            kit_path = generate_emergency_kit(session, load_config().get("name", "User"), recovery_key=rec_key)
+            ok(f"Emergency Kit generated at: {kit_path}")
 
 
 def import_dialog(vault: Dict[str, Any], session: Session) -> None:
@@ -750,14 +836,18 @@ def import_dialog(vault: Dict[str, Any], session: Session) -> None:
     ok(f"Import completed: {added} added, {skipped} skipped.")
 
 
-def config_dialog(session: Session) -> None:
+def config_dialog(session: Session, vault: Optional[Dict[str, Any]] = None) -> Optional[Session]:
     print_header("Vault Settings")
     cfg = load_config()
-    print(f"  1. Theme:             {cfg.get('theme', 'auto')}")
-    print(f"  2. Clipboard Timeout: {CLIPBOARD_TIMEOUT}s")
-    print(f"  3. Inactivity Lock:   {AUTO_LOCK_SECONDS}s")
+    rec_status = get_recovery_status()
+    print(f"  1. Theme:                    {cfg.get('theme', 'auto')}")
+    print(f"  2. Clipboard Timeout:        {CLIPBOARD_TIMEOUT}s")
+    print(f"  3. Inactivity Lock:          {AUTO_LOCK_SECONDS}s")
     if is_dpapi_available():
-        print(f"  4. Windows Quick PIN: {'Enabled' if cfg.get('quick_unlock_enabled') else 'Disabled'}")
+        print(f"  4. Windows Quick PIN:        {'Enabled' if cfg.get('quick_unlock_enabled') else 'Disabled'}")
+    print(f"  5. Master Recovery Key:      {'Configured' if rec_status.get('configured') else 'Not Configured'}")
+    if vault is not None:
+        print("  6. Change Master Password")
 
     sub = prompt("Select setting to update (or Enter to cancel): ").strip()
     if sub == "1":
@@ -782,6 +872,33 @@ def config_dialog(session: Session) -> None:
                 save_quick_unlock(session, pin)
                 save_config(quick_unlock_enabled=True)
                 ok("Quick PIN enabled.")
+    elif sub == "5":
+        if confirm("Generate / Rotate Master Password Recovery Key now?"):
+            rec_key, rec_path = create_recovery_envelope(session)
+            print(f"\n  {WARN}{BOLD}SAVE YOUR MASTER PASSWORD RECOVERY KEY:{RST}")
+            print(f"  Recovery Key: {BOLD}{ACCENT}{rec_key}{RST}\n")
+            ok(f"Recovery envelope written to: {rec_path}")
+    elif sub == "6" and vault is not None:
+        new_pwd = secret_prompt("Enter new Master Password: ")
+        if not new_pwd:
+            warn("Cancelled.")
+            return None
+        valid, msg, _ = validate_master_password_strength(new_pwd)
+        if not valid:
+            warn(msg)
+            if not confirm("Proceed with this password anyway?", default=False):
+                return None
+        confirm_pwd = secret_prompt("Confirm new Master Password: ")
+        if new_pwd != confirm_pwd:
+            err("Passwords do not match.")
+            return None
+        new_sess, new_rec = change_master_password(session, vault, new_pwd)
+        ok("Master password updated and vault re-encrypted.")
+        if new_rec:
+            print(f"\n  {WARN}{BOLD}ROTATED RECOVERY KEY (UPDATE YOUR COPY):{RST}")
+            print(f"  Recovery Key: {BOLD}{ACCENT}{new_rec}{RST}\n")
+        return new_sess
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1259,7 +1376,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pwned.add_argument("name", nargs="?", default="", help="Entry name or empty for full audit")
 
     # emergency-kit
-    subparsers.add_parser("emergency-kit", help="Generate printable emergency recovery kit")
+    p_ek = subparsers.add_parser("emergency-kit", help="Generate printable emergency recovery kit")
+    p_ek.add_argument("--with-recovery-key", action="store_true", help="Generate a new Recovery Key and embed it into the kit")
 
     # backup
     p_bak = subparsers.add_parser("backup", help="Create encrypted vault backup")
@@ -1361,6 +1479,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = subparsers.add_parser("completion", help="Generate shell tab-completion scripts")
     p_comp.add_argument("shell", choices=["powershell", "bash", "zsh", "fish", "enable"], help="Target shell")
 
+    # setup
+    p_setup = subparsers.add_parser("setup", help="Initialize a new encrypted vault account")
+    p_setup.add_argument("--name", type=str, default="", help="Owner display name")
+    p_setup.add_argument("--new-password-env", type=str, default="", help="Env var holding initial master password")
+
+    # recovery-key
+    p_rkey = subparsers.add_parser("recovery-key", help="Setup, check status, or verify Master Password Recovery Key")
+    p_rkey.add_argument("action", nargs="?", choices=["setup", "status", "verify"], default="status", help="Recovery key action")
+    p_rkey.add_argument("key_value", nargs="?", default="", help="Recovery key string (for verify)")
+    p_rkey.add_argument("--recovery-key", type=str, default="", help="Recovery key string (for verify)")
+    p_rkey.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    # recover
+    p_rec = subparsers.add_parser("recover", help="Recover vault using Recovery Key and set a new Master Password")
+    p_rec.add_argument("--recovery-key", type=str, default="", help="Recovery key string (or VAULT_RECOVERY_KEY env)")
+    p_rec.add_argument("--new-password-env", type=str, default="", help="Env var holding new master password")
+    p_rec.add_argument("--keep-recovery-key", action="store_true", help="Keep using the existing Recovery Key after recovery")
+    p_rec.add_argument("--force", action="store_true", help="Accept new password without interactive strength confirmation")
+    p_rec.add_argument("--json", action="store_true", help="Output recovery metadata as JSON")
+
+    # passwd
+    p_pwd = subparsers.add_parser("passwd", help="Change the vault Master Password")
+    p_pwd.add_argument("--new-password-env", type=str, default="", help="Env var holding new master password")
+    p_pwd.add_argument("--force", action="store_true", help="Accept new password without interactive strength confirmation")
+    p_pwd.add_argument("--no-recovery-update", action="store_true", help="Skip updating configured recovery envelope")
+    p_pwd.add_argument("--json", action="store_true", help="Output password change status as JSON")
+
+    # reset
+    p_rst = subparsers.add_parser("reset", help="Reset forgotten local vault account to start fresh")
+    p_rst.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+    p_rst.add_argument("--no-archive", action="store_true", help="Delete encrypted files instead of archiving")
+    p_rst.add_argument("--shred", action="store_true", help="Securely shred removed files")
+    p_rst.add_argument("--keep-config", action="store_true", help="Keep existing configuration preferences")
+    p_rst.add_argument("--json", action="store_true", help="Output reset summary as JSON")
+
     # git-credential
     p_git = subparsers.add_parser("git-credential", help=argparse.SUPPRESS)
     p_git.add_argument("action", choices=["get", "store", "erase"])
@@ -1369,6 +1522,36 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("host", help=argparse.SUPPRESS)
 
     return parser
+
+
+def _read_new_master_password(env_name: str = "", force: bool = False, prompt_label: str = "New Master Password") -> Optional[str]:
+    """Obtain and validate a new master password from environment or interactive double-prompt."""
+    if env_name:
+        val = os.environ.get(env_name, "")
+        if not val:
+            err(f"Environment variable '{env_name}' is not set or empty.")
+            return None
+        valid, msg, _ = validate_master_password_strength(val)
+        if not valid and not force:
+            err(msg)
+            return None
+        return val
+
+    while True:
+        candidate = secret_prompt(f"Enter {prompt_label} (min 10 chars): ")
+        if not candidate:
+            warn("Cancelled.")
+            return None
+        valid, msg, _ = validate_master_password_strength(candidate)
+        if not valid and not force:
+            warn(msg)
+            if not confirm("Use this password anyway?", default=False):
+                continue
+        confirm_val = secret_prompt(f"Confirm {prompt_label}: ")
+        if candidate != confirm_val:
+            err("Passwords do not match. Please try again.")
+            continue
+        return candidate
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1475,6 +1658,125 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(f"  {k:<28} {cfg[k]}\n")
             sys.stdout.write("  " + "-" * 55 + "\n\n")
             return 0
+
+    if args.command == "setup":
+        vf = _vault_path()
+        if vf.exists():
+            err(f"Vault already exists at {vf}. Run 'vault reset' first to start fresh.")
+            return 1
+        new_env = getattr(args, "new_password_env", "")
+        owner = getattr(args, "name", "")
+        if new_env:
+            pwd = _read_new_master_password(new_env, force=True, prompt_label="Master Password")
+            if not pwd:
+                return 1
+            if owner:
+                save_config(name=owner)
+            session = new_session(pwd)
+            save_vault(session, {})
+            clear_failures()
+            rec_key, rec_path = create_recovery_envelope(session)
+            ok(f"Vault initialized at {vf}")
+            print(f"  Recovery Key: {BOLD}{ACCENT}{rec_key}{RST}")
+            note(f"Recovery envelope stored at: {rec_path}")
+            return 0
+        sess, _vault = initialize_new_vault(owner_name=owner or None)
+        return 0 if sess is not None else 1
+
+    if args.command == "reset":
+        if not getattr(args, "yes", False):
+            warn("Resetting your local account removes active access to the current encrypted vault.")
+            if not getattr(args, "no_archive", False):
+                note("Existing encrypted containers will be safely moved to an archive folder.")
+            else:
+                warn("Permanent deletion selected (--no-archive): existing containers will be erased.")
+            if not confirm("Proceed with resetting your local vault account?", default=False):
+                note("Reset cancelled.")
+                return 0
+        summary = reset_vault_account(
+            archive=not getattr(args, "no_archive", False),
+            shred=getattr(args, "shred", False),
+            keep_config=getattr(args, "keep_config", False),
+        )
+        if getattr(args, "json", False):
+            sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+            return 0
+        ok(f"Local vault account reset in {summary['app_dir']}.")
+        if summary["archive_dir"]:
+            note(f"Previous encrypted files archived at: {summary['archive_dir']}")
+        note("Run 'vault' or 'vault setup' to create a new Master Password and Recovery Key.")
+        return 0
+
+    if args.command == "recovery-key" and getattr(args, "action", "status") != "setup":
+        action = args.action
+        if action == "status":
+            status = get_recovery_status()
+            if getattr(args, "json", False):
+                sys.stdout.write(json.dumps(status, indent=2) + "\n")
+                return 0
+            if status["configured"]:
+                ok(f"Master Password Recovery Key is configured at: {status['path']}")
+                note(f"Last updated: {status['modified']} ({status['size']} bytes)")
+            else:
+                warn("Master Password Recovery Key is not configured.")
+                note("Run 'vault recovery-key setup' while unlocked to create one.")
+            return 0
+        elif action == "verify":
+            rk = getattr(args, "recovery_key", "") or getattr(args, "key_value", "") or os.environ.get("VAULT_RECOVERY_KEY", "")
+            if not rk:
+                rk = prompt("Enter Recovery Key to verify: ").strip()
+            if not rk:
+                err("No recovery key supplied.")
+                return 1
+            if verify_recovery_key(rk):
+                ok("Recovery Key verified successfully against recovery envelope.")
+                return 0
+            err("Invalid Recovery Key or recovery envelope not configured.")
+            return 1
+
+    if args.command == "recover":
+        status = get_recovery_status()
+        if not status.get("configured"):
+            err("No Master Password Recovery Key is configured on this device.")
+            note("If you have lost access and cannot unlock, run 'vault reset' to start a new account.")
+            return 1
+        rk = getattr(args, "recovery_key", "") or os.environ.get("VAULT_RECOVERY_KEY", "")
+        if not rk:
+            rk = prompt("Enter your Master Password Recovery Key (PVREC-...): ").strip()
+        if not rk:
+            err("Recovery Key is required.")
+            return 1
+        new_pwd = _read_new_master_password(
+            getattr(args, "new_password_env", ""),
+            force=getattr(args, "force", False),
+            prompt_label="New Master Password",
+        )
+        if not new_pwd:
+            return 1
+        try:
+            with Spinner("Recovering vault and rotating encryption"):
+                new_sess, recovered_vault, active_rec_key = recover_vault_with_key(
+                    rk,
+                    new_pwd,
+                    rotate_recovery_key=not getattr(args, "keep_recovery_key", False),
+                )
+        except Exception as exc:
+            err(f"Recovery failed: {exc}")
+            return 1
+        if getattr(args, "json", False):
+            sys.stdout.write(json.dumps({
+                "status": "recovered",
+                "entries": len(recovered_vault),
+                "recovery_key": active_rec_key,
+            }, indent=2) + "\n")
+            return 0
+        ok(f"Vault recovered successfully ({len(recovered_vault)} entries preserved) with your new Master Password.")
+        if not getattr(args, "keep_recovery_key", False):
+            print(f"\n  {WARN}{BOLD}NEW MASTER PASSWORD RECOVERY KEY (SAVE THIS NOW):{RST}")
+            print("  " + G_H * 60)
+            print(f"  Recovery Key: {BOLD}{ACCENT}{active_rec_key}{RST}")
+            print("  " + G_H * 60)
+        return 0
 
     # Commands requiring unlock
     master_pwd = get_master_password(args)
@@ -1869,12 +2171,55 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ok("All vault passwords are clean.")
 
         elif args.command == "emergency-kit":
-            p = generate_emergency_kit(session, load_config().get("name", "User"))
+            rk: Optional[str] = None
+            if getattr(args, "with_recovery_key", False):
+                rk, rec_p = create_recovery_envelope(session)
+                ok(f"Generated new Master Password Recovery Key at: {rec_p}")
+                print(f"  Recovery Key: {BOLD}{ACCENT}{rk}{RST}")
+            p = generate_emergency_kit(session, load_config().get("name", "User"), recovery_key=rk)
             ok(f"Printable Emergency Kit created: {p}")
+
+        elif args.command == "recovery-key":
+            rec_key, rec_path = create_recovery_envelope(session)
+            if getattr(args, "json", False):
+                sys.stdout.write(json.dumps({"status": "configured", "path": str(rec_path), "recovery_key": rec_key}, indent=2) + "\n")
+                return 0
+            print(f"\n  {WARN}{BOLD}SAVE YOUR MASTER PASSWORD RECOVERY KEY:{RST}")
+            print("  " + G_H * 60)
+            print(f"  Recovery Key: {BOLD}{ACCENT}{rec_key}{RST}")
+            print("  " + G_H * 60)
+            ok(f"Encrypted recovery envelope written to: {rec_path}")
+            return 0
+
+        elif args.command == "passwd":
+            new_pwd = _read_new_master_password(
+                getattr(args, "new_password_env", ""),
+                force=getattr(args, "force", False),
+                prompt_label="New Master Password",
+            )
+            if not new_pwd:
+                return 1
+            _, updated_rk = change_master_password(
+                session,
+                vault,
+                new_pwd,
+                update_recovery=not getattr(args, "no_recovery_update", False),
+            )
+            if getattr(args, "json", False):
+                payload_out: Dict[str, Any] = {"status": "updated"}
+                if updated_rk:
+                    payload_out["recovery_key"] = updated_rk
+                sys.stdout.write(json.dumps(payload_out, indent=2) + "\n")
+                return 0
+            ok("Master Password changed successfully and vault re-encrypted.")
+            if updated_rk:
+                print(f"\n  {WARN}{BOLD}ROTATED RECOVERY KEY (UPDATE YOUR COPY):{RST}")
+                print(f"  Recovery Key: {BOLD}{ACCENT}{updated_rk}{RST}\n")
+            return 0
 
         elif args.command == "backup":
             if getattr(args, "check_all", False):
-                target_dir = getattr(args, "dir", None) or APP_DIR
+                target_dir = getattr(args, "dir", None) or _app_dir_path()
                 all_results = verify_all_backups(target_dir, master_pwd)
                 if getattr(args, "json", False):
                     serializable = [
@@ -1907,7 +2252,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 1
             elif getattr(args, "prune", None) is not None:
                 retention = args.prune if isinstance(args.prune, int) and args.prune > 0 else 10
-                target_dir = args.output.parent if args.output else APP_DIR
+                target_dir = args.output.parent if args.output else _app_dir_path()
                 pruned = prune_backups(target_dir, max_backups=retention)
                 ok(f"Pruned {len(pruned)} old backup file(s).")
                 return 0

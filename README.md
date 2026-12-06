@@ -191,6 +191,11 @@ vault totp GitHub
 
 | Command | Description |
 | --- | --- |
+| `vault setup` | Run initial onboarding wizard to create vault and Recovery Key |
+| `vault recovery-key [setup\|status\|verify]` | Generate, inspect, or verify Master Password Recovery Key (`recovery.enc`) |
+| `vault recover` | Recover encrypted vault with Recovery Key and set a new Master Password |
+| `vault passwd` | Change Master Password and re-encrypt vault containers cleanly |
+| `vault reset [--yes] [--no-archive]` | Reset forgotten local vault account (archives encrypted containers by default) |
 | `vault backup [--output <path>]` | Create encrypted vault backup archive |
 | `vault backup --compress` | Create gzip-compressed encrypted backup archive (`.pvex.gz`) |
 | `vault backup --verify <path>` | Verify decryptability and schema integrity of a backup file |
@@ -198,7 +203,7 @@ vault totp GitHub
 | `vault backup --prune [n]` | Prune oldest backups exceeding retention count (default: 10) |
 | `vault snapshot --list` | List timestamped rolling snapshots created before writes |
 | `vault snapshot --restore <path>` | Restore snapshot with automated pre-restore safety copy |
-| `vault emergency-kit` | Generate printable Emergency Recovery Sheet |
+| `vault emergency-kit [--with-recovery-key]` | Generate printable Emergency Recovery Sheet |
 
 ### Import and Export
 
@@ -250,15 +255,18 @@ Vault files are stored in a dedicated local directory with restricted user-only 
 
 - **Windows**: `%USERPROFILE%\.local_password_vault` (hardened via NTFS DACLs / `icacls`)
 - **macOS / Linux**: `~/.local_password_vault` (permissions set to `0700`)
+- Override storage location with environment variable `PASSWORDVAULT_DIR`.
 
 ```text
 ~/.local_password_vault/
 |-- vault.enc             # Primary authenticated AES-256-GCM vault container
 |-- trash.enc             # Encrypted deleted credentials container
+|-- recovery.enc          # Argon2id + AES-256-GCM wrapped Master Password Recovery Key
 |-- config.json           # User preferences (theme, timeouts, security policies)
 |-- attempts.json         # HMAC-signed authentication attempt tracking (anti-bruteforce)
 |-- quick_unlock.dat      # DPAPI-protected session token (Windows only)
 |-- names.txt             # Plaintext index of entry names (optional tab-completion)
+|-- archives/             # Archived containers preserved during vault reset
 \-- snapshots/            # Timestamped pre-write rolling snapshots (*.snap)
 ```
 
@@ -266,10 +274,10 @@ Vault files are stored in a dedicated local directory with restricted user-only 
 
 ## Testing and Quality Assurance
 
-The repository includes a comprehensive automated test suite covering cryptographic derivation, AEAD encryption, tamper detection, CLI commands, importers, exporters, and UI rendering:
+The repository includes a comprehensive automated test suite covering cryptographic derivation, AEAD encryption, tamper detection, recovery keys, CLI commands, importers, exporters, and UI rendering:
 
 ```powershell
-# Run full automated test suite (108 tests)
+# Run full automated test suite (115 tests)
 python -m pytest
 
 # Run linting and style validation

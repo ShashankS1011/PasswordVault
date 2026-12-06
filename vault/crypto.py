@@ -10,6 +10,8 @@ import os
 import secrets
 import struct
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -28,16 +30,35 @@ from vault.constants import (
     EXPORT_MAGIC_V3,
     LEGACY_PBKDF2_ITERATIONS,
     OLD_BACKUP_MAGIC,
-    QUICK_UNLOCK_FILE,
-    SALT_FILE,
+    QUICK_UNLOCK_FILE,  # noqa: F401
+    RECOVERY_FILE,  # noqa: F401
+    RECOVERY_MAGIC,
+    SALT_FILE,  # noqa: F401
     SCRYPT_N_LOG2,
     SCRYPT_P,
     SCRYPT_R,
-    VAULT_FILE,
+    VAULT_FILE,  # noqa: F401
     VAULT_MAGIC_V2,
     VAULT_MAGIC_V3,
     VAULT_SCHEMA_VERSION,
+    resolve_vault_path,
 )
+
+
+def _vault_file_path() -> Path:
+    return resolve_vault_path("VAULT_FILE", "vault.enc")
+
+
+def _salt_file_path() -> Path:
+    return resolve_vault_path("SALT_FILE", "salt.key")
+
+
+def _quick_unlock_file_path() -> Path:
+    return resolve_vault_path("QUICK_UNLOCK_FILE", "quick_unlock.dat")
+
+
+def _recovery_file_path() -> Path:
+    return resolve_vault_path("RECOVERY_FILE", "recovery.enc")
 
 
 def zero_buffer(buf: Any) -> None:
@@ -336,6 +357,36 @@ def decrypt_container(data: bytes, master_password: str) -> Tuple[Session, Dict[
         raise ValueError("unrecognized vault format header")
 
 
+def decrypt_container_with_session(data: bytes, session: Session) -> Dict[str, Any]:
+    """Decrypt v3 or v2 vault container directly using an active Session key."""
+    from vault.models import validate_vault_data
+
+    if data.startswith(VAULT_MAGIC_V3):
+        if len(data) <= _HEADER_LEN_V3 + _NONCE_LEN + 16:
+            raise ValueError("vault container is corrupted or truncated")
+        header = data[:_HEADER_LEN_V3]
+        nonce = data[_HEADER_LEN_V3 : _HEADER_LEN_V3 + _NONCE_LEN]
+        ciphertext = data[_HEADER_LEN_V3 + _NONCE_LEN :]
+        aad = header + nonce
+        try:
+            plaintext = session.aesgcm.decrypt(nonce, ciphertext, aad)
+        except Exception as e:
+            raise InvalidToken("session key does not match vault container") from e
+        payload = json.loads(plaintext.decode("utf-8"))
+        return validate_vault_data(payload)
+
+    elif data.startswith(VAULT_MAGIC_V2):
+        if len(data) <= _HEADER_LEN_V2:
+            raise ValueError("vault file too short")
+        try:
+            payload = json.loads(session.fernet.decrypt(data[_HEADER_LEN_V2:]).decode("utf-8"))
+        except Exception as e:
+            raise InvalidToken("session key does not match vault container") from e
+        return validate_vault_data(payload)
+
+    raise ValueError("unrecognized vault format header")
+
+
 def decrypt_legacy(token: bytes, master_password: str, salt: bytes) -> Dict[str, Any]:
     """Decrypt v1 legacy PBKDF2 container."""
     from vault.models import validate_vault_data
@@ -358,7 +409,8 @@ def decrypt_any_backup(data: bytes, master_password: str) -> Dict[str, Any]:
     if data.startswith(OLD_BACKUP_MAGIC):
         start = len(OLD_BACKUP_MAGIC)
         return decrypt_legacy(data[start + 16 :], master_password, data[start : start + 16])
-    for path in (SALT_FILE, SALT_FILE.with_suffix(".v1.bak")):
+    salt_p = _salt_file_path()
+    for path in (salt_p, salt_p.with_suffix(".v1.bak")):
         if path.exists():
             salt = path.read_bytes()
             try:
@@ -372,22 +424,25 @@ def save_vault(session: Session, vault_data: Dict[str, Any]) -> None:
     """Save vault data securely with atomic write and snapshot backup."""
     from vault.storage import secure_write, sync_names_index, take_snapshot
 
-    take_snapshot(VAULT_FILE)
-    secure_write(VAULT_FILE, pack_container(session, vault_data))
+    vf = _vault_file_path()
+    take_snapshot(vf)
+    secure_write(vf, pack_container(session, vault_data))
     sync_names_index(vault_data)
 
 
 def open_vault_file(master_password: str) -> Tuple[Optional[Session], Dict[str, Any], bool]:
     """Open and decrypt local vault file; reports if migration is required."""
-    data = VAULT_FILE.read_bytes()
+    vf = _vault_file_path()
+    sf = _salt_file_path()
+    data = vf.read_bytes()
     if data.startswith(VAULT_MAGIC_V3):
         session, vault = decrypt_container(data, master_password)
         return session, vault, False
     elif data.startswith(VAULT_MAGIC_V2):
         session, vault = decrypt_container(data, master_password)
         return session, vault, True  # needs upgrade to v3 Argon2id
-    elif SALT_FILE.exists():
-        salt = SALT_FILE.read_bytes()
+    elif sf.exists():
+        salt = sf.read_bytes()
         return None, decrypt_legacy(data, master_password, salt), True
     raise ValueError("Unrecognized vault file format")
 
@@ -396,17 +451,18 @@ def migrate_to_argon2(master_password: str, vault: Dict[str, Any]) -> Session:
     """Upgrade existing vault to Argon2id + AEAD AES-256-GCM container."""
     from vault.storage import secure_write
 
-    if VAULT_FILE.exists():
-        backup_file = VAULT_FILE.with_suffix(".enc.pre-v3.bak")
-        backup_file.write_bytes(VAULT_FILE.read_bytes())
+    vf = _vault_file_path()
+    if vf.exists():
+        backup_file = vf.with_suffix(".enc.pre-v3.bak")
+        backup_file.write_bytes(vf.read_bytes())
 
     session = new_session(master_password)
     save_vault(session, vault)
     # Verify roundtrip
-    _, check = decrypt_container(VAULT_FILE.read_bytes(), master_password)
+    _, check = decrypt_container(vf.read_bytes(), master_password)
     if check != vault:
-        if VAULT_FILE.with_suffix(".enc.pre-v3.bak").exists():
-            secure_write(VAULT_FILE, VAULT_FILE.with_suffix(".enc.pre-v3.bak").read_bytes())
+        if vf.with_suffix(".enc.pre-v3.bak").exists():
+            secure_write(vf, vf.with_suffix(".enc.pre-v3.bak").read_bytes())
         raise RuntimeError("upgrade verification failed; original vault left untouched")
     return session
 
@@ -524,7 +580,7 @@ def save_quick_unlock(session: Session, pin: str, timeout_seconds: int = 7200) -
         entropy = _derive_pin_entropy(pin)
 
         protected = _dpapi_protect(encoded, entropy)
-        QUICK_UNLOCK_FILE.write_bytes(protected)
+        _quick_unlock_file_path().write_bytes(protected)
         return True
     except Exception:
         return False
@@ -532,16 +588,17 @@ def save_quick_unlock(session: Session, pin: str, timeout_seconds: int = 7200) -
 
 def try_quick_unlock(pin: str) -> Optional[Session]:
     """Attempt quick unlock using DPAPI and user PIN."""
-    if not is_dpapi_available() or not QUICK_UNLOCK_FILE.exists() or not pin:
+    qu_file = _quick_unlock_file_path()
+    if not is_dpapi_available() or not qu_file.exists() or not pin:
         return None
     try:
-        protected = QUICK_UNLOCK_FILE.read_bytes()
+        protected = qu_file.read_bytes()
         entropy = _derive_pin_entropy(pin)
 
         unprotected = _dpapi_unprotect(protected, entropy)
         data = json.loads(unprotected.decode("utf-8"))
         if time.time() > data.get("expires_at", 0):
-            QUICK_UNLOCK_FILE.unlink(missing_ok=True)
+            qu_file.unlink(missing_ok=True)
             return None
 
         raw_key = base64.b64decode(data["key"])
@@ -562,7 +619,7 @@ def try_quick_unlock(pin: str) -> Optional[Session]:
 def clear_quick_unlock() -> None:
     """Purge any saved quick unlock credentials."""
     try:
-        QUICK_UNLOCK_FILE.unlink(missing_ok=True)
+        _quick_unlock_file_path().unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -591,6 +648,11 @@ def verify_vault_integrity(data: bytes) -> Tuple[bool, str]:
         return True, "Valid V2 container structure"
     elif data.startswith(EXPORT_MAGIC_GZ) or data.startswith(EXPORT_MAGIC_V3) or data.startswith(EXPORT_MAGIC):
         return True, "Valid export archive structure"
+    elif data.startswith(RECOVERY_MAGIC):
+        min_rc = len(RECOVERY_MAGIC) + 16 + 4 + _NONCE_LEN + 16
+        if len(data) <= min_rc:
+            return False, f"Recovery envelope truncated (expected > {min_rc} bytes, got {len(data)})"
+        return True, "Valid recovery envelope structure"
     return False, "Unrecognized or corrupted container header magic"
 
 
@@ -701,5 +763,252 @@ def benchmark_argon2() -> List[Dict[str, Any]]:
             "elapsed_ms": elapsed_ms,
         })
     return results
+
+
+# ---------------------------------------------------------------------------
+# Master Password Recovery Key System & Password Rotation
+# ---------------------------------------------------------------------------
+_RECOVERY_HEADER_LEN = len(RECOVERY_MAGIC) + 16 + 4
+
+
+def generate_recovery_key() -> str:
+    """Generate a 160-bit CSPRNG Master Password Recovery Key in Base32 blocks."""
+    raw = os.urandom(20)
+    b32 = base64.b32encode(raw).decode("ascii").rstrip("=")
+    groups = [b32[i : i + 4] for i in range(0, len(b32), 4)]
+    return "PVREC-" + "-".join(groups)
+
+
+def normalize_recovery_key(recovery_key: str) -> str:
+    """Normalize a formatted recovery key by stripping separators and case."""
+    cleaned = recovery_key.strip()
+    compact = cleaned.replace("-", "").replace(" ", "").replace("_", "").upper()
+    if compact.startswith("PVREC") and len(compact) > 5:
+        body = compact[5:]
+        if body.isalnum():
+            return body
+    if len(compact) == 32 and compact.isalnum():
+        return compact
+    return cleaned
+
+
+def create_recovery_envelope(
+    session: Session,
+    recovery_key: Optional[str] = None,
+    output_path: Optional[Path] = None,
+) -> Tuple[str, Path]:
+    """Create an Argon2id + AES-256-GCM encrypted recovery envelope wrapping the vault key."""
+    from vault.storage import secure_write
+
+    display_key = recovery_key.strip() if recovery_key else generate_recovery_key()
+    secret_material = normalize_recovery_key(display_key)
+    if len(secret_material) < 12:
+        raise ValueError("Recovery key must be at least 12 characters")
+
+    rec_salt = os.urandom(16)
+    nonce = os.urandom(_NONCE_LEN)
+    mem_mb = ARGON2_MEMORY_COST // 1024
+    header = (
+        RECOVERY_MAGIC
+        + rec_salt
+        + struct.pack("!BBH", ARGON2_TIME_COST, ARGON2_PARALLELISM, mem_mb)
+    )
+    aad = header + nonce
+
+    wrap_key = derive_argon2_key(
+        secret_material,
+        rec_salt,
+        iterations=ARGON2_TIME_COST,
+        memory_cost=ARGON2_MEMORY_COST,
+        lanes=ARGON2_PARALLELISM,
+    )
+
+    payload = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "vault_salt_prefix": session.salt.hex()[:8],
+        "kdf_type": session.kdf_type,
+        "salt": base64.b64encode(session.salt).decode("ascii"),
+        "raw_key": base64.b64encode(session.raw_key).decode("ascii"),
+        "argon2_time": session.argon2_time,
+        "argon2_mem": session.argon2_mem,
+        "argon2_lanes": session.argon2_lanes,
+        "n_log2": session.n_log2,
+        "r": session.r,
+        "p": session.p,
+    }
+    raw_payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    ciphertext = AESGCM(wrap_key).encrypt(nonce, raw_payload, aad)
+
+    target = output_path or _recovery_file_path()
+    secure_write(target, header + nonce + ciphertext)
+    return display_key, target
+
+
+def decrypt_recovery_envelope(
+    recovery_key: str,
+    recovery_path: Optional[Path] = None,
+) -> Tuple[Session, Dict[str, Any]]:
+    """Decrypt recovery envelope using a recovery key and reconstruct the vault Session."""
+    target = recovery_path or _recovery_file_path()
+    if not target.is_file():
+        raise FileNotFoundError(f"Recovery key file not found: {target}")
+
+    data = target.read_bytes()
+    if not data.startswith(RECOVERY_MAGIC):
+        raise ValueError("Invalid recovery envelope magic header")
+    if len(data) <= _RECOVERY_HEADER_LEN + _NONCE_LEN + 16:
+        raise ValueError("Recovery envelope is corrupted or truncated")
+
+    idx = len(RECOVERY_MAGIC)
+    rec_salt = data[idx : idx + 16]
+    idx += 16
+    time_cost, lanes, mem_mb = struct.unpack("!BBH", data[idx : idx + 4])
+    mem_cost = mem_mb * 1024
+
+    header = data[:_RECOVERY_HEADER_LEN]
+    nonce = data[_RECOVERY_HEADER_LEN : _RECOVERY_HEADER_LEN + _NONCE_LEN]
+    ciphertext = data[_RECOVERY_HEADER_LEN + _NONCE_LEN :]
+    aad = header + nonce
+
+    secret_material = normalize_recovery_key(recovery_key)
+    wrap_key = derive_argon2_key(
+        secret_material,
+        rec_salt,
+        iterations=time_cost,
+        memory_cost=mem_cost,
+        lanes=lanes,
+    )
+    try:
+        plaintext = AESGCM(wrap_key).decrypt(nonce, ciphertext, aad)
+    except Exception as e:
+        raise InvalidToken("Invalid recovery key or corrupted recovery envelope") from e
+
+    payload = json.loads(plaintext.decode("utf-8"))
+    raw_key = base64.b64decode(payload["raw_key"])
+    vault_salt = base64.b64decode(payload["salt"])
+    restored_session = Session(
+        key=base64.urlsafe_b64encode(raw_key),
+        salt=vault_salt,
+        n_log2=int(payload.get("n_log2", SCRYPT_N_LOG2)),
+        r=int(payload.get("r", SCRYPT_R)),
+        p=int(payload.get("p", SCRYPT_P)),
+        kdf_type=str(payload.get("kdf_type", "argon2")),
+        raw_key=raw_key,
+        argon2_time=int(payload.get("argon2_time", ARGON2_TIME_COST)),
+        argon2_mem=int(payload.get("argon2_mem", ARGON2_MEMORY_COST)),
+        argon2_lanes=int(payload.get("argon2_lanes", ARGON2_PARALLELISM)),
+    )
+    return restored_session, payload
+
+
+def verify_recovery_key(
+    recovery_key: str,
+    recovery_path: Optional[Path] = None,
+) -> bool:
+    """Verify that the supplied recovery key unlocks the local recovery envelope."""
+    try:
+        decrypt_recovery_envelope(recovery_key, recovery_path=recovery_path)
+        return True
+    except Exception:
+        return False
+
+
+def get_recovery_status(recovery_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return status metadata for the local recovery key envelope without decrypting."""
+    target = recovery_path or _recovery_file_path()
+    if not target.is_file():
+        return {
+            "configured": False,
+            "path": str(target),
+            "valid_header": False,
+            "size": 0,
+            "modified": None,
+        }
+    raw = target.read_bytes()
+    valid, msg = verify_vault_integrity(raw)
+    stat = target.stat()
+    return {
+        "configured": valid,
+        "path": str(target),
+        "valid_header": valid,
+        "integrity_message": msg,
+        "size": stat.st_size,
+        "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+    }
+
+
+def _migrate_trash_session(old_session: Session, new_session_obj: Session) -> None:
+    """Re-encrypt trash container if present when the vault master key changes."""
+    from vault.storage import _trash_path, load_trash, save_trash
+
+    tp = _trash_path()
+    if not tp.is_file():
+        return
+    try:
+        items = load_trash(old_session)
+    except Exception:
+        return
+    if items:
+        save_trash(new_session_obj, items)
+    else:
+        save_trash(new_session_obj, [])
+
+
+def change_master_password(
+    current_session: Session,
+    vault_data: Dict[str, Any],
+    new_master_password: str,
+    update_recovery: bool = True,
+) -> Tuple[Session, Optional[str]]:
+    """Re-encrypt vault and trash with a new master password, refreshing recovery key if enabled."""
+    from vault.storage import clear_failures
+
+    new_sess = new_session(new_master_password)
+    save_vault(new_sess, vault_data)
+    _migrate_trash_session(current_session, new_sess)
+    clear_quick_unlock()
+    clear_failures()
+
+    new_rec_key: Optional[str] = None
+    rec_path = _recovery_file_path()
+    if update_recovery and rec_path.is_file():
+        new_rec_key, _ = create_recovery_envelope(new_sess, output_path=rec_path)
+
+    return new_sess, new_rec_key
+
+
+def recover_vault_with_key(
+    recovery_key: str,
+    new_master_password: str,
+    rotate_recovery_key: bool = True,
+    recovery_path: Optional[Path] = None,
+) -> Tuple[Session, Dict[str, Any], str]:
+    """Recover an encrypted vault using a Recovery Key and reset its master password without data loss."""
+    from vault.storage import clear_failures
+
+    rec_target = recovery_path or _recovery_file_path()
+    old_session, _meta = decrypt_recovery_envelope(recovery_key, recovery_path=rec_target)
+
+    vf = _vault_file_path()
+    if not vf.is_file():
+        raise FileNotFoundError(f"Vault container not found: {vf}")
+
+    vault_data = decrypt_container_with_session(vf.read_bytes(), old_session)
+    new_sess = new_session(new_master_password)
+    save_vault(new_sess, vault_data)
+    _migrate_trash_session(old_session, new_sess)
+
+    clear_failures()
+    clear_quick_unlock()
+
+    next_key_input = None if rotate_recovery_key else recovery_key
+    active_key, _ = create_recovery_envelope(
+        new_sess,
+        recovery_key=next_key_input,
+        output_path=rec_target,
+    )
+    return new_sess, vault_data, active_key
+
 
 
